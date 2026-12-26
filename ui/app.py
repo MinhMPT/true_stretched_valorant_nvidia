@@ -3,9 +3,10 @@ from __future__ import annotations
 import os
 import queue
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 from core.admin import is_admin, relaunch_as_admin
 from core.backup import has_pending_recovery, load_backup
@@ -21,134 +22,177 @@ from core.nvidia_api import NvidiaController
 from core.orchestrator import TrueStretchedOrchestrator, ValorantWatcher
 from core.settings_store import load_preferences, save_preferences
 from core.valorant_config import find_valorant_profiles
+from ui.animator import AnimationEngine, ease_out_fluent
+from ui.fluent_render import clear_cache
+from ui.theme import (
+    ICONS,
+    FontSet,
+    ThemePalette,
+    apply_window_dwm_theme,
+    detect_windows_animations_enabled,
+    interpolate_palette,
+    resolve_fonts,
+    resolve_palette,
+)
+from ui.widgets import (
+    FluentButton,
+    FluentCard,
+    FluentExpander,
+    FluentInfoBar,
+    FluentNavPane,
+    FluentProgressBar,
+    FluentScrollFrame,
+    FluentSettingsCard,
+    FluentStatusBadge,
+    FluentThemePreviewCard,
+    FluentToggleSwitch,
+    NavItemSpec,
+    ViewportPreviewCanvas,
+)
 
-# Tactical Calibration Instrument Palette
-BG_CANVAS = "#12161F"
-BG_SURFACE = "#191F2C"
-BG_ELEVATED = "#202838"
-BORDER = "#2A3346"
-TEXT_PRIMARY = "#ECE8E1"
-TEXT_MUTED = "#8B96A8"
-ACCENT_CRIMSON = "#FF4655"
-ACCENT_CRIMSON_HOVER = "#E03A48"
-ACCENT_SAFE = "#2EE59D"
-ACCENT_WARN = "#F5A623"
 
-FONT_DISPLAY = ("Bahnschrift", 15, "bold")
-FONT_SECTION = ("Bahnschrift", 11, "bold")
-FONT_BODY = ("Segoe UI", 9)
-FONT_BODY_BOLD = ("Segoe UI", 9, "bold")
-FONT_MONO = ("Consolas", 9)
+STEP_DEFINITIONS: List[Tuple[str, str, str, str]] = [
+    ("backup", "0. Lưu backup trạng thái gốc", "Chụp snapshot độ phân giải, Hz, driver & Valorant INI (bắt buộc).", "shield"),
+    ("nvidia_res", "1. Tạo profile NVIDIA & giữ Hz an toàn", "Thêm custom resolution vào driver NVIDIA với timing CVT-RB.", "display"),
+    ("nvidia_scale", "2. NVIDIA Scaling: Full-screen trên GPU", "Ép Windows CCD & NVIDIA phóng đầy màn hình không viền đen.", "bolt"),
+    ("valorant_ini", "3. Chỉnh Valorant INI", "Cập nhật Display Mode, tắt Letterbox và đồng bộ độ phân giải.", "valorant"),
+    ("win_res", "4. Đổi độ phân giải Windows & ổn định Hz", "Áp dụng mode mới và tự sửa nếu Windows tụt về 60Hz.", "settings"),
+    ("mon_driver", "5. Tắt PnP Monitor Driver màn hình chọn", "Chỉ tắt đúng PnPDeviceID của màn hình mục tiêu để mở khóa stretched.", "display"),
+    ("mouse_accel", "6. Chuột: Enhance pointer precision", "Áp dụng thiết lập gia tốc chuột và tự khôi phục khi tắt.", "mouse"),
+]
 
 
 class ConfirmRollbackDialog(tk.Toplevel):
-    """Safety confirmation dialog that auto-rolls back on timeout."""
+    """WinUI 3 ContentDialog-style safety confirmation dialog with smooth countdown bar."""
 
     def __init__(
         self,
         parent: tk.Tk,
+        palette: ThemePalette,
+        fonts: FontSet,
+        animator: AnimationEngine,
         timeout_seconds: int,
         res_label: str,
-        on_keep: callable,
-        on_revert: callable,
+        on_keep: Callable[[], None],
+        on_revert: Callable[[], None],
     ) -> None:
         super().__init__(parent)
         self.title("Xác nhận hiển thị an toàn")
-        self.configure(bg=BG_SURFACE)
+        self.configure(bg=palette.bg_mica)
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
 
-        self._remaining = max(5, int(timeout_seconds))
+        self._palette = palette
+        self._fonts = fonts
+        self._animator = animator
+        self._total_s = float(max(5, int(timeout_seconds)))
+        self._start_time = time.perf_counter()
         self._on_keep = on_keep
         self._on_revert = on_revert
         self._decided = False
+        self._after_id: Optional[str] = None
 
-        w, h = 420, 200
+        w, h = 448, 224
         px = parent.winfo_x() + max(0, (parent.winfo_width() - w) // 2)
         py = parent.winfo_y() + max(0, (parent.winfo_height() - h) // 2)
         self.geometry(f"{w}x{h}+{px}+{py}")
 
-        frame = tk.Frame(self, bg=BG_SURFACE, highlightbackground=BORDER, highlightthickness=1, padx=20, pady=18)
-        frame.pack(fill="both", expand=True)
+        card = FluentCard(self, palette, radius=8, padx=22, pady=18, bg_outer=palette.bg_mica, expand_body=True)
+        card.pack(fill="both", expand=True, padx=10, pady=10)
+
+        hdr = tk.Frame(card.body, bg=palette.card_bg)
+        hdr.pack(fill="x")
+        tk.Label(hdr, text=ICONS["warning"], font=fonts.icon_lg, fg=palette.warning_fg, bg=palette.card_bg).pack(side="left", padx=(0, 8))
+        tk.Label(hdr, text="Kiểm tra tín hiệu màn hình", font=fonts.subtitle, fg=palette.text_primary, bg=palette.card_bg, anchor="w").pack(side="left")
 
         tk.Label(
-            frame,
-            text="Kiểm tra tín hiệu màn hình",
-            font=FONT_SECTION,
-            fg=TEXT_PRIMARY,
-            bg=BG_SURFACE,
-            anchor="w",
-        ).pack(fill="x")
-
-        tk.Label(
-            frame,
-            text=f"Đã chuyển sang {res_label}. Nếu màn hình hiển thị bình thường, hãy xác nhận để giữ cấu hình.",
-            font=FONT_BODY,
-            fg=TEXT_MUTED,
-            bg=BG_SURFACE,
-            wraplength=375,
+            card.body,
+            text=f"Đã chuyển sang {res_label}. Nếu màn hình hiển thị bình thường, hãy xác nhận để giữ cấu hình này.",
+            font=fonts.body,
+            fg=palette.text_secondary,
+            bg=palette.card_bg,
+            wraplength=380,
             justify="left",
-        ).pack(fill="x", pady=(6, 10))
+            anchor="w",
+        ).pack(fill="x", pady=(10, 12))
+
+        self._progress = FluentProgressBar(card.body, palette, animator, height=4, bg_surface=palette.card_bg)
+        self._progress.pack(fill="x", pady=(0, 8))
+        self._progress.set_progress(1.0)
 
         self._countdown_var = tk.StringVar()
         tk.Label(
-            frame,
+            card.body,
             textvariable=self._countdown_var,
-            font=FONT_MONO,
-            fg=ACCENT_WARN,
-            bg=BG_SURFACE,
+            font=fonts.mono,
+            fg=palette.warning_fg,
+            bg=palette.card_bg,
             anchor="w",
         ).pack(fill="x", pady=(0, 14))
 
-        btns = tk.Frame(frame, bg=BG_SURFACE)
+        btns = tk.Frame(card.body, bg=palette.card_bg)
         btns.pack(fill="x")
 
-        tk.Button(
+        FluentButton(
             btns,
+            palette,
+            fonts,
+            animator,
             text="Giữ cài đặt",
-            font=FONT_BODY_BOLD,
-            bg=ACCENT_SAFE,
-            fg="#0B1118",
-            activebackground="#25C987",
-            relief="flat",
-            padx=16,
-            pady=6,
-            cursor="hand2",
+            icon=ICONS["check"],
+            variant="accent",
             command=self._keep,
+            bg_surface=palette.card_bg,
         ).pack(side="left")
 
-        tk.Button(
+        FluentButton(
             btns,
+            palette,
+            fonts,
+            animator,
             text="Khôi phục ngay",
-            font=FONT_BODY,
-            bg=BG_ELEVATED,
-            fg=TEXT_PRIMARY,
-            activebackground=BORDER,
-            relief="flat",
-            padx=14,
-            pady=6,
-            cursor="hand2",
+            icon=ICONS["restore"],
+            variant="standard",
             command=self._revert,
+            bg_surface=palette.card_bg,
         ).pack(side="left", padx=(10, 0))
 
         self.protocol("WM_DELETE_WINDOW", self._revert)
+        self.after(20, lambda: apply_window_dwm_theme(self, palette))
         self._tick()
 
     def _tick(self) -> None:
         if self._decided:
             return
-        if self._remaining <= 0:
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        elapsed = time.perf_counter() - self._start_time
+        remaining = max(0.0, self._total_s - elapsed)
+        self._progress.set_progress(remaining / self._total_s if self._total_s > 0 else 0.0)
+        secs = int(remaining + 0.999)
+        self._countdown_var.set(f"Tự động khôi phục sau {secs} giây...")
+        if remaining <= 0.0:
             self._revert()
             return
-        self._countdown_var.set(f"Tự động khôi phục sau {self._remaining} giây...")
-        self._remaining -= 1
-        self.after(1000, self._tick)
+        self._after_id = self.after(33, self._tick)
+
+    def _cancel_timer(self) -> None:
+        if self._after_id is not None:
+            try:
+                self.after_cancel(self._after_id)
+            except tk.TclError:
+                pass
+            self._after_id = None
 
     def _keep(self) -> None:
         if self._decided:
             return
         self._decided = True
+        self._cancel_timer()
         self.destroy()
         self._on_keep()
 
@@ -156,27 +200,60 @@ class ConfirmRollbackDialog(tk.Toplevel):
         if self._decided:
             return
         self._decided = True
+        self._cancel_timer()
         self.destroy()
         self._on_revert()
 
 
 class TrueStretchedApp(tk.Tk):
+    """Windows 11 Settings / PowerToys styled True Stretched NVIDIA desktop app."""
+
     def __init__(self) -> None:
         super().__init__()
-        self.title("True Stretched NVIDIA — Valorant Display Calibration")
-        self.configure(bg=BG_CANVAS)
-        self.geometry("1160x790")
-        self.minsize(1000, 700)
+        self.title("True Stretched NVIDIA")
+        self.geometry("1140x760")
+        self.minsize(900, 640)
 
         self.logger = AppLogger()
         self.orchestrator = TrueStretchedOrchestrator(self.logger)
         self.prefs: UserPreferences = load_preferences()
+
+        # Respect system reduced motion on first boot, then user setting
+        sys_anim = detect_windows_animations_enabled()
+        initial_anim = bool(self.prefs.animations_enabled and sys_anim)
+
+        self.palette: ThemePalette = resolve_palette(self.prefs.theme_mode)
+        self.fonts: FontSet = resolve_fonts(self)
+        self.animator = AnimationEngine(self, enabled=initial_anim, frame_ms=16)
+
+        self.configure(bg=self.palette.bg_mica)
 
         self.monitors: List[MonitorInfo] = []
         self.presets: List[StretchPreset] = []
         self.is_stretched_active = False
         self._busy = False
         self._restoring_prefs = True
+        self._current_page = "home"
+        self._manual_nav_toggle = False
+        self._last_win_w = 0
+        self._resize_nav_after: Optional[str] = None
+        self._log_poll_after_id: Optional[str] = None
+        self._log_entries: List[Tuple[str, str, str, bool]] = []  # (ts, level, msg, is_raw)
+        self._log_filter = "ALL"
+
+        # Theme tracking registries
+        self._page_scrolls: Dict[str, FluentScrollFrame] = {}
+        self._page_frames: Dict[str, tk.Frame] = {}
+        self._themed_fluent: List = []
+        self._themed_bg_labels: List[Tuple[tk.Label, str, str]] = []  # (label, bg_attr, fg_attr)
+        self._themed_bg_frames: List[Tuple[tk.Frame, str]] = []       # (frame, bg_attr)
+        self._themed_entries: List[tk.Entry] = []
+        self._themed_spinboxes: List[tk.Spinbox] = []
+        self._themed_dividers: List[tk.Frame] = []
+        self._step_badges: Dict[str, List[FluentStatusBadge]] = {k: [] for k, *_ in STEP_DEFINITIONS}
+        self._theme_cards: Dict[str, FluentThemePreviewCard] = {}
+        self._log_filter_btns: Dict[str, FluentButton] = {}
+        self._valorant_profiles: List[ValorantProfileInfo] = []
 
         # Step toggle vars initialized from saved preferences
         st = self.prefs.steps
@@ -201,6 +278,7 @@ class TrueStretchedApp(tk.Tk):
         )
         self.var_auto_watch = tk.BooleanVar(value=st.auto_watch_valorant)
         self.var_custom_val_dir = tk.StringVar(value=st.custom_valorant_config_dir)
+        self.var_animations = tk.BooleanVar(value=self.prefs.animations_enabled)
 
         # Selection vars
         self.var_monitor = tk.StringVar()
@@ -209,7 +287,7 @@ class TrueStretchedApp(tk.Tk):
         self.var_custom_h = tk.StringVar(value=str(self.prefs.target_height))
         self.var_target_hz = tk.IntVar(value=self.prefs.target_hz or 60)
         self.var_max_hz_label = tk.StringVar(value="Max an toàn: -- Hz")
-        self.var_hotkey_label = tk.StringVar(value="Phím tắt khẩn cấp: Ctrl+Shift+F12")
+        self.var_hotkey_label = tk.StringVar(value="Ctrl+Shift+F12")
         self.var_val_profile_filter = tk.StringVar(value="Tất cả tài khoản")
         mode_labels = {
             1: "Windowed Fullscreen (1 - Khuyên dùng)",
@@ -220,11 +298,8 @@ class TrueStretchedApp(tk.Tk):
             value=mode_labels.get(st.valorant_fullscreen_mode, mode_labels[1])
         )
 
-        self._step_badges: Dict[str, tk.Label] = {}
-        self._valorant_profiles: List[ValorantProfileInfo] = []
-
         self._configure_ttk_styles()
-        self._build_ui()
+        self._build_shell()
         self.report_callback_exception = self._handle_tk_exception
 
         # Global Panic Hotkey
@@ -244,629 +319,1245 @@ class TrueStretchedApp(tk.Tk):
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        # Load historical logs from previous sessions first
+        # Load historical logs, monitors, and profiles
         self._load_existing_logs()
-
-        # Initial load
         self._refresh_monitors(apply_saved_prefs=True)
         self._refresh_valorant_profiles()
         self._restoring_prefs = False
+        self._navigate_to("home", animate=False)
         self._poll_logs()
+        self.after(30, lambda: apply_window_dwm_theme(self, self.palette))
         self.after(300, self._check_pending_recovery)
 
-    def _configure_ttk_styles(self) -> None:
-        style = ttk.Style(self)
-        style.theme_use("clam")
-        style.configure(
-            "TCombobox",
-            fieldbackground=BG_ELEVATED,
-            background=BG_ELEVATED,
-            foreground=TEXT_PRIMARY,
-            bordercolor=BORDER,
-            arrowcolor=TEXT_PRIMARY,
-            padding=5,
-        )
-        style.map(
-            "TCombobox",
-            fieldbackground=[("readonly", BG_ELEVATED)],
-            selectbackground=[("readonly", BG_ELEVATED)],
-            selectforeground=[("readonly", TEXT_PRIMARY)],
-        )
+    # --- Theme & TTK Style Helpers ---
 
-    def _panel(self, parent: tk.Widget, **pack_kw) -> tk.Frame:
-        frame = tk.Frame(
-            parent,
-            bg=BG_SURFACE,
-            highlightbackground=BORDER,
-            highlightthickness=1,
-        )
-        if pack_kw:
-            frame.pack(**pack_kw)
+    def _reg_frame(self, frame: tk.Frame, bg_attr: str = "bg_content") -> tk.Frame:
+        self._themed_bg_frames.append((frame, bg_attr))
         return frame
 
-    def _build_ui(self) -> None:
-        # Top Header Bar
-        header = tk.Frame(self, bg=BG_SURFACE, highlightbackground=BORDER, highlightthickness=1, padx=20, pady=12)
-        header.pack(fill="x")
+    def _reg_label(self, label: tk.Label, bg_attr: str = "bg_content", fg_attr: str = "text_primary") -> tk.Label:
+        self._themed_bg_labels.append((label, bg_attr, fg_attr))
+        return label
 
-        title_box = tk.Frame(header, bg=BG_SURFACE)
-        title_box.pack(side="left")
-        tk.Label(
-            title_box,
-            text="True Stretched NVIDIA",
-            font=FONT_DISPLAY,
-            fg=TEXT_PRIMARY,
-            bg=BG_SURFACE,
-        ).pack(side="left")
-        tk.Label(
-            title_box,
-            text="  Valorant Display Calibration",
-            font=FONT_BODY,
-            fg=TEXT_MUTED,
-            bg=BG_SURFACE,
-        ).pack(side="left", pady=(3, 0))
+    def _reg_fluent(self, widget, *extra):
+        self._themed_fluent.append((widget, extra))
+        return widget
 
-        right_hdr = tk.Frame(header, bg=BG_SURFACE)
-        right_hdr.pack(side="right")
+    def _configure_ttk_styles(self) -> None:
+        p = self.palette
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure(
+            "Fluent.TCombobox",
+            fieldbackground=p.control_input_bg,
+            background=p.control_bg,
+            foreground=p.text_primary,
+            bordercolor=p.control_border,
+            lightcolor=p.control_border,
+            darkcolor=p.control_border,
+            arrowcolor=p.text_secondary,
+            padding=6,
+            font=self.fonts.body,
+        )
+        style.map(
+            "Fluent.TCombobox",
+            fieldbackground=[("readonly", p.control_input_bg), ("disabled", p.control_bg)],
+            background=[("active", p.control_hover), ("readonly", p.control_bg)],
+            foreground=[("readonly", p.text_primary), ("disabled", p.text_disabled)],
+            selectbackground=[("readonly", p.control_input_bg)],
+            selectforeground=[("readonly", p.text_primary)],
+            bordercolor=[("focus", p.accent), ("active", p.control_border)],
+        )
+        # Ensure dropdown Listbox respects Light & Dark theme
+        self.option_add("*TCombobox*Listbox.background", p.card_bg)
+        self.option_add("*TCombobox*Listbox.foreground", p.text_primary)
+        self.option_add("*TCombobox*Listbox.selectBackground", p.accent)
+        self.option_add("*TCombobox*Listbox.selectForeground", p.text_on_accent)
+        self.option_add("*TCombobox*Listbox.font", f"{{{self.fonts.text_family}}} 9")
 
-        tk.Label(
-            right_hdr,
-            textvariable=self.var_hotkey_label,
-            font=FONT_MONO,
-            fg=TEXT_MUTED,
-            bg=BG_SURFACE,
-        ).pack(side="left", padx=(0, 14))
+    def _on_quick_theme_toggle(self) -> None:
+        next_mode = "light" if self.palette.mode == "dark" else "dark"
+        self.set_theme_mode(next_mode)
 
-        if is_admin():
-            tk.Label(
-                right_hdr,
-                text="Administrator",
-                font=FONT_BODY_BOLD,
-                fg=ACCENT_SAFE,
-                bg=BG_ELEVATED,
-                padx=10,
-                pady=4,
-            ).pack(side="left", padx=(0, 10))
-        else:
-            tk.Button(
-                right_hdr,
+    def set_theme_mode(self, mode: str, animate: bool = True) -> None:
+        normalized = mode.lower() if mode.lower() in ("system", "light", "dark") else "system"
+        self.prefs.theme_mode = normalized
+        target_palette = resolve_palette(normalized)
+        start_palette = self.palette
+
+        for m, card in self._theme_cards.items():
+            card.set_selected(m == normalized)
+
+        self._persist_preferences()
+
+        if not animate or not self.animator.enabled or start_palette.mode == target_palette.mode:
+            self._apply_palette_now(target_palette)
+            return
+
+        # Smooth cross-fade for shell surfaces, then crisp final apply across all widgets
+        def frame(u: float) -> None:
+            mid = interpolate_palette(start_palette, target_palette, u)
+            try:
+                self.configure(bg=mid.bg_mica)
+                self._content_shell.configure(bg=mid.bg_content, highlightbackground=mid.bg_content_border)
+                self._page_host.configure(bg=mid.bg_content)
+                self._nav.configure(bg=mid.bg_mica)
+            except tk.TclError:
+                pass
+
+        self.animator.animate(
+            "theme_fade",
+            170,
+            frame,
+            easing=ease_out_fluent,
+            on_complete=lambda: self._apply_palette_now(target_palette),
+        )
+
+    def _apply_palette_now(self, palette: ThemePalette) -> None:
+        self.palette = palette
+        self.configure(bg=palette.bg_mica)
+        self._configure_ttk_styles()
+        apply_window_dwm_theme(self, palette)
+
+        self._content_shell.configure(bg=palette.bg_content, highlightbackground=palette.bg_content_border)
+        self._page_host.configure(bg=palette.bg_content)
+        self._nav.apply_theme(palette)
+
+        for sf in self._page_scrolls.values():
+            sf.apply_theme(palette)
+        for pf in self._page_frames.values():
+            try:
+                pf.configure(bg=palette.bg_content)
+            except tk.TclError:
+                pass
+        for fr, bg_attr in self._themed_bg_frames:
+            try:
+                fr.configure(bg=getattr(palette, bg_attr))
+            except tk.TclError:
+                pass
+        for lbl, bg_attr, fg_attr in self._themed_bg_labels:
+            try:
+                lbl.configure(bg=getattr(palette, bg_attr), fg=getattr(palette, fg_attr))
+            except tk.TclError:
+                pass
+        for div in self._themed_dividers:
+            try:
+                div.configure(bg=palette.divider)
+            except tk.TclError:
+                pass
+        for entry in self._themed_entries:
+            try:
+                entry.configure(
+                    bg=palette.control_input_bg,
+                    fg=palette.text_primary,
+                    insertbackground=palette.text_primary,
+                    highlightbackground=palette.control_border,
+                    highlightcolor=palette.accent,
+                )
+            except tk.TclError:
+                pass
+        for sp in self._themed_spinboxes:
+            try:
+                sp.configure(
+                    bg=palette.control_input_bg,
+                    fg=palette.text_primary,
+                    buttonbackground=palette.control_bg,
+                    insertbackground=palette.text_primary,
+                    highlightbackground=palette.control_border,
+                    highlightcolor=palette.accent,
+                )
+            except tk.TclError:
+                pass
+
+        for widget, extra in self._themed_fluent:
+            try:
+                if extra:
+                    bg_val = getattr(palette, extra[0])
+                    widget.apply_theme(palette, bg_val)
+                else:
+                    widget.apply_theme(palette)
+            except tk.TclError:
+                pass
+
+        for card in self._theme_cards.values():
+            card.apply_theme(palette)
+
+        # Log widget & tags
+        if hasattr(self, "_log_text"):
+            self._log_box.configure(bg=palette.log_bg, highlightbackground=palette.card_border)
+            self._log_text.configure(bg=palette.log_bg, fg=palette.text_primary, insertbackground=palette.text_primary)
+            self._log_text.tag_configure("INFO", foreground=palette.log_info)
+            self._log_text.tag_configure("SUCCESS", foreground=palette.log_success)
+            self._log_text.tag_configure("WARNING", foreground=palette.log_warning)
+            self._log_text.tag_configure("ERROR", foreground=palette.log_error)
+            self._log_scrollbar.configure(
+                bg=palette.scrollbar_thumb,
+                troughcolor=palette.scrollbar_track,
+                activebackground=palette.scrollbar_thumb_hover,
+            )
+
+        self._update_admin_visuals()
+        self._redraw_preview(animate=False)
+
+    # --- Shell & Navigation ---
+
+    def _build_shell(self) -> None:
+        p = self.palette
+
+        nav_items = [
+            NavItemSpec("home", "Tổng quan", ICONS["home"]),
+            NavItemSpec("display", "Màn hình & Độ phân giải", ICONS["display"]),
+            NavItemSpec("pipeline", "Quy trình & An toàn", ICONS["pipeline"]),
+            NavItemSpec("valorant", "Tài khoản Valorant", ICONS["valorant"]),
+            NavItemSpec("logs", "Nhật ký hoạt động", ICONS["logs"]),
+            NavItemSpec("appearance", "Giao diện & Hệ thống", ICONS["appearance"], footer=True),
+        ]
+
+        self._nav = FluentNavPane(
+            self,
+            p,
+            self.fonts,
+            self.animator,
+            items=nav_items,
+            on_select=lambda k: self._navigate_to(k, animate=True),
+            on_quick_theme_toggle=self._on_quick_theme_toggle,
+            initial_key="home",
+            on_manual_toggle=lambda _exp: setattr(self, "_manual_nav_toggle", True),
+        )
+        self._nav.pack(side="left", fill="y")
+
+        # Main WinUI 3 rounded content surface area
+        self._content_shell = tk.Frame(
+            self,
+            bg=p.bg_content,
+            highlightbackground=p.bg_content_border,
+            highlightthickness=1,
+        )
+        self._content_shell.pack(side="left", fill="both", expand=True, padx=(0, 8), pady=(4, 8))
+        self._content_shell.bind("<Configure>", self._on_shell_resize, add="+")
+
+        self._page_host = tk.Frame(self._content_shell, bg=p.bg_content)
+        self._page_host.pack(fill="both", expand=True)
+
+        # Build all 6 pages upfront so every var/control is immediately available
+        self._build_page_home()
+        self._build_page_display()
+        self._build_page_pipeline()
+        self._build_page_valorant()
+        self._build_page_logs()
+        self._build_page_appearance()
+
+        for sf in self._page_scrolls.values():
+            sf.bind_new_children()
+
+    def _create_scrollable_page(self, key: str, title: str, subtitle: str = "") -> tk.Frame:
+        sf = FluentScrollFrame(self._page_host, self.palette, self.animator, padx=28, pady=22)
+        self._page_scrolls[key] = sf
+        self._page_frames[key] = sf
+
+        hdr = self._reg_frame(tk.Frame(sf.inner, bg=self.palette.bg_content), "bg_content")
+        hdr.pack(fill="x", pady=(0, 14))
+        left = self._reg_frame(tk.Frame(hdr, bg=self.palette.bg_content), "bg_content")
+        left.pack(side="left", fill="x", expand=True)
+        lbl = self._reg_label(
+            tk.Label(left, text=title, font=self.fonts.page_title, fg=self.palette.text_primary, bg=self.palette.bg_content, anchor="w"),
+            "bg_content",
+            "text_primary",
+        )
+        lbl.pack(anchor="w")
+        if subtitle:
+            self._reg_label(
+                tk.Label(left, text=subtitle, font=self.fonts.body, fg=self.palette.text_secondary, bg=self.palette.bg_content, anchor="w"),
+                "bg_content",
+                "text_secondary",
+            ).pack(anchor="w", pady=(2, 0))
+        hdr._right_slot = self._reg_frame(tk.Frame(hdr, bg=self.palette.bg_content), "bg_content")  # type: ignore[attr-defined]
+        hdr._right_slot.pack(side="right", anchor="ne")  # type: ignore[attr-defined]
+        sf._header_right = hdr._right_slot  # type: ignore[attr-defined]
+        return sf.inner
+
+    def _section_heading(self, parent: tk.Frame, text: str, pady: Tuple[int, int] = (14, 6)) -> tk.Label:
+        lbl = self._reg_label(
+            tk.Label(parent, text=text, font=self.fonts.section, fg=self.palette.text_primary, bg=self.palette.bg_content, anchor="w"),
+            "bg_content",
+            "text_primary",
+        )
+        lbl.pack(fill="x", pady=pady)
+        return lbl
+
+    def _navigate_to(self, key: str, animate: bool = True) -> None:
+        if key not in self._page_frames:
+            return
+        self._current_page = key
+        self._nav.select(key, notify=False)
+
+        for k, frame in self._page_frames.items():
+            if k != key:
+                frame.place_forget()
+
+        target = self._page_frames[key]
+        sf = self._page_scrolls.get(key)
+        if sf is not None:
+            sf.scroll_to_top()
+
+        if not animate or not self.animator.enabled:
+            self.animator.cancel("page_enter")
+            target.place(x=0, y=0, relwidth=1.0, relheight=1.0)
+            return
+
+        def frame(u: float) -> None:
+            offset_y = int(round((1.0 - u) * 22.0))
+            target.place(x=0, y=offset_y, relwidth=1.0, relheight=1.0)
+
+        self.animator.animate("page_enter", 210, frame, easing=ease_out_fluent)
+
+    def _on_shell_resize(self, _event: tk.Event) -> None:
+        try:
+            win_w = self.winfo_width()
+        except tk.TclError:
+            return
+        if win_w <= 1 or win_w == self._last_win_w:
+            return
+        self._last_win_w = win_w
+        if self._manual_nav_toggle:
+            return
+        if self._resize_nav_after is not None:
+            try:
+                self.after_cancel(self._resize_nav_after)
+            except tk.TclError:
+                pass
+        self._resize_nav_after = self.after(120, lambda: self._apply_responsive_nav(win_w))
+
+    def _apply_responsive_nav(self, width: int) -> None:
+        self._resize_nav_after = None
+        if self._manual_nav_toggle:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        if width < 960 and self._nav.is_expanded:
+            self._nav.set_expanded(False, animate=True)
+        elif width >= 1040 and not self._nav.is_expanded:
+            self._nav.set_expanded(True, animate=True)
+
+    # --- Page 1: Tổng quan (Home) ---
+
+    def _build_page_home(self) -> None:
+        p = self.palette
+        body = self._create_scrollable_page(
+            "home", "Tổng quan", "Quản lý nhanh chế độ True Stretched và trạng thái màn hình cho Valorant."
+        )
+        hr = self._page_scrolls["home"]._header_right  # type: ignore[attr-defined]
+
+        self._hotkey_pill = self._reg_fluent(
+            FluentStatusBadge(hr, p, self.fonts, status="info", detail="Ctrl+Shift+F12", bg_surface=p.bg_content),
+            "bg_content",
+        )
+        self._hotkey_pill.pack(side="left", padx=(0, 8), pady=(6, 0))
+
+        self._admin_badge = self._reg_fluent(
+            FluentStatusBadge(hr, p, self.fonts, status="done", detail="Administrator", bg_surface=p.bg_content),
+            "bg_content",
+        )
+        self._admin_btn = self._reg_fluent(
+            FluentButton(
+                hr,
+                p,
+                self.fonts,
+                self.animator,
                 text="Cấp quyền Admin",
-                font=FONT_BODY_BOLD,
-                fg="#0B1118",
-                bg=ACCENT_WARN,
-                activebackground="#D9901A",
-                relief="flat",
-                padx=10,
-                pady=4,
-                cursor="hand2",
+                icon=ICONS["shield"],
+                variant="standard",
                 command=self._request_admin,
-            ).pack(side="left", padx=(0, 10))
+                bg_surface=p.bg_content,
+            ),
+            "bg_content",
+        )
+        self._update_admin_visuals()
 
-        tk.Button(
-            right_hdr,
-            text="Khôi phục khẩn cấp",
-            font=FONT_BODY,
-            fg=TEXT_PRIMARY,
-            bg=BG_ELEVATED,
-            activebackground=BORDER,
-            relief="flat",
-            padx=12,
-            pady=4,
-            cursor="hand2",
-            command=self._emergency_restore,
+        # Hero Status Card
+        hero = self._reg_fluent(FluentCard(body, p, radius=8, padx=20, pady=16, bg_outer=p.bg_content), "bg_content")
+        hero.pack(fill="x", pady=(0, 10))
+        hbody = hero.body
+
+        top = self._reg_frame(tk.Frame(hbody, bg=p.card_bg), "card_bg")
+        top.pack(fill="x")
+
+        left = self._reg_frame(tk.Frame(top, bg=p.card_bg), "card_bg")
+        left.pack(side="left", fill="x", expand=True)
+
+        status_row = self._reg_frame(tk.Frame(left, bg=p.card_bg), "card_bg")
+        status_row.pack(anchor="w")
+
+        self._status_dot = self._reg_label(
+            tk.Label(status_row, text="●", font=("Segoe UI", 12), fg=p.text_tertiary, bg=p.card_bg),
+            "card_bg",
+            "text_tertiary",
+        )
+        self._status_dot.pack(side="left", padx=(0, 8))
+
+        self._status_text = self._reg_label(
+            tk.Label(status_row, text="Màn hình gốc (Native)", font=self.fonts.subtitle, fg=p.text_primary, bg=p.card_bg),
+            "card_bg",
+            "text_primary",
+        )
+        self._status_text.pack(side="left")
+
+        self._hero_summary = self._reg_label(
+            tk.Label(
+                left,
+                text="Chưa chọn màn hình",
+                font=self.fonts.body,
+                fg=p.text_secondary,
+                bg=p.card_bg,
+                anchor="w",
+            ),
+            "card_bg",
+            "text_secondary",
+        )
+        self._hero_summary.pack(anchor="w", pady=(4, 0))
+
+        actions = self._reg_frame(tk.Frame(top, bg=p.card_bg), "card_bg")
+        actions.pack(side="right", padx=(16, 0))
+
+        self._toggle_btn = self._reg_fluent(
+            FluentButton(
+                actions,
+                p,
+                self.fonts,
+                self.animator,
+                text="Bật True Stretched",
+                icon=ICONS["play"],
+                variant="accent",
+                height=36,
+                padx=18,
+                command=self._on_toggle_clicked,
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
+        )
+        self._toggle_btn.pack(side="left")
+
+        self._emergency_btn = self._reg_fluent(
+            FluentButton(
+                actions,
+                p,
+                self.fonts,
+                self.animator,
+                text="Khôi phục khẩn cấp",
+                icon=ICONS["restore"],
+                variant="standard",
+                height=36,
+                padx=14,
+                command=self._emergency_restore,
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
+        )
+        self._emergency_btn.pack(side="left", padx=(8, 0))
+
+        self._hero_progress = self._reg_fluent(
+            FluentProgressBar(hbody, p, self.animator, height=4, bg_surface=p.card_bg),
+            "card_bg",
+        )
+        self._hero_progress.pack(fill="x", pady=(14, 0))
+
+        # Contextual warning InfoBar (shown only when needed)
+        self._home_infobar = self._reg_fluent(
+            FluentInfoBar(body, p, self.fonts, severity="warning", title="", message="", bg_outer=p.bg_content),
+            "bg_content",
+        )
+        self._home_infobar_visible = False
+
+        # Viewport Preview Card
+        prev_card = self._reg_fluent(FluentCard(body, p, radius=6, padx=16, pady=14, bg_outer=p.bg_content), "bg_content")
+        prev_card.pack(fill="x", pady=(0, 10))
+        self._reg_label(
+            tk.Label(prev_card.body, text="Mô phỏng tỉ lệ hiển thị", font=self.fonts.body_strong, fg=p.text_primary, bg=p.card_bg, anchor="w"),
+            "card_bg",
+            "text_primary",
+        ).pack(fill="x", pady=(0, 8))
+
+        self._preview_home = ViewportPreviewCanvas(prev_card.body, p, self.fonts, self.animator, height=192)
+        self._preview_home.pack(fill="x")
+        self._reg_fluent(self._preview_home)
+
+        self._preview_meta = self._reg_label(
+            tk.Label(prev_card.body, text="", font=self.fonts.mono, fg=p.text_secondary, bg=p.card_bg, anchor="w"),
+            "card_bg",
+            "text_secondary",
+        )
+        self._preview_meta.pack(fill="x", pady=(8, 0))
+
+        # Quick settings cards
+        self._section_heading(body, "Cài đặt nhanh")
+
+        auto_watch_card = self._reg_fluent(
+            FluentSettingsCard(
+                body,
+                p,
+                self.fonts,
+                title="Tự động bật/tắt theo Valorant (Auto-Watch)",
+                description="Tự động kích hoạt True Stretched khi mở game và khôi phục màn hình gốc khi thoát.",
+                icon=ICONS["bolt"],
+                bg_outer=p.bg_content,
+            ),
+            "bg_content",
+        )
+        auto_watch_card.pack(fill="x", pady=(0, 6))
+        self._reg_fluent(
+            FluentToggleSwitch(
+                auto_watch_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                variable=self.var_auto_watch,
+                command=self._on_auto_watch_toggled,
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
+        ).pack(side="right")
+
+        self._quick_display_card = self._reg_fluent(
+            FluentSettingsCard(
+                body,
+                p,
+                self.fonts,
+                title="Màn hình & Độ phân giải đang chọn",
+                description="Nhấn để tùy chỉnh màn hình, preset, Hz an toàn và profile NVIDIA.",
+                icon=ICONS["display"],
+                on_click=lambda: self._navigate_to("display", animate=True),
+                animator=self.animator,
+                bg_outer=p.bg_content,
+            ),
+            "bg_content",
+        )
+        self._quick_display_card.pack(fill="x", pady=(0, 6))
+
+        # Live Pipeline Overview Expander
+        self._home_pipeline_exp = self._reg_fluent(
+            FluentExpander(
+                body,
+                p,
+                self.fonts,
+                self.animator,
+                title="Tiến trình kích hoạt (Bước 0–6)",
+                description="Xem trực tiếp trạng thái thực thi của từng bước khi bật hoặc khôi phục.",
+                icon=ICONS["pipeline"],
+                expanded=False,
+                bg_outer=p.bg_content,
+            ),
+            "bg_content",
+        )
+        self._home_pipeline_exp.pack(fill="x", pady=(0, 6))
+
+        for key, label_txt, _desc, _icon in STEP_DEFINITIONS:
+            row = self._reg_frame(tk.Frame(self._home_pipeline_exp.content, bg=p.card_bg_secondary), "card_bg_secondary")
+            row.pack(fill="x", pady=3)
+            self._reg_label(
+                tk.Label(row, text=label_txt, font=self.fonts.body, fg=p.text_primary, bg=p.card_bg_secondary, anchor="w"),
+                "card_bg_secondary",
+                "text_primary",
+            ).pack(side="left")
+            badge = self._reg_fluent(
+                FluentStatusBadge(row, p, self.fonts, status="pending", detail="Chờ", bg_surface=p.card_bg_secondary),
+                "card_bg_secondary",
+            )
+            badge.pack(side="right")
+            self._step_badges[key].append(badge)
+
+    # --- Page 2: Màn hình & Độ phân giải ---
+
+    def _build_page_display(self) -> None:
+        p = self.palette
+        body = self._create_scrollable_page(
+            "display",
+            "Màn hình & Độ phân giải",
+            "Chọn màn hình mục tiêu, preset True Stretched và quản lý tần số quét an toàn (không OC).",
+        )
+
+        # Live preview card synchronized with Home
+        prev_card = self._reg_fluent(FluentCard(body, p, radius=6, padx=16, pady=12, bg_outer=p.bg_content), "bg_content")
+        prev_card.pack(fill="x", pady=(0, 10))
+        self._preview_display = ViewportPreviewCanvas(prev_card.body, p, self.fonts, self.animator, height=168)
+        self._preview_display.pack(fill="x")
+        self._reg_fluent(self._preview_display)
+
+        # Monitor Selection Card
+        mon_card = self._reg_fluent(
+            FluentSettingsCard(
+                body,
+                p,
+                self.fonts,
+                title="Màn hình mục tiêu",
+                description="Chọn đúng màn hình chạy Valorant (chỉ màn hình này bị tắt driver khi kích hoạt).",
+                icon=ICONS["display"],
+                bg_outer=p.bg_content,
+            ),
+            "bg_content",
+        )
+        mon_card.pack(fill="x", pady=(0, 6))
+        self._mon_combo = ttk.Combobox(mon_card.control_frame, textvariable=self.var_monitor, state="readonly", width=36, style="Fluent.TCombobox")
+        self._mon_combo.pack(side="left", padx=(0, 8))
+        self._mon_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_monitor_changed(preserve_custom=False))
+        self._reg_fluent(
+            FluentButton(
+                mon_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                text="Làm mới",
+                icon=ICONS["refresh"],
+                command=lambda: self._refresh_monitors(apply_saved_prefs=False),
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
         ).pack(side="left")
 
-        # Main 2-column body
-        body = tk.Frame(self, bg=BG_CANVAS, padx=18, pady=14)
-        body.pack(fill="both", expand=True)
-        body.columnconfigure(0, weight=5, uniform="col")
-        body.columnconfigure(1, weight=6, uniform="col")
-        body.rowconfigure(0, weight=1)
-
-        left_col = tk.Frame(body, bg=BG_CANVAS)
-        left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
-
-        right_col = tk.Frame(body, bg=BG_CANVAS)
-        right_col.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
-
-        self._build_left_column(left_col)
-        self._build_right_column(right_col)
-
-    def _build_left_column(self, parent: tk.Frame) -> None:
-        # 1. Master Toggle Card
-        hero = self._panel(parent, fill="x", pady=(0, 10))
-        hero_in = tk.Frame(hero, bg=BG_SURFACE, padx=16, pady=12)
-        hero_in.pack(fill="x")
-
-        top_row = tk.Frame(hero_in, bg=BG_SURFACE)
-        top_row.pack(fill="x")
-
-        self._status_dot = tk.Label(top_row, text="●", font=("Segoe UI", 12), fg=TEXT_MUTED, bg=BG_SURFACE)
-        self._status_dot.pack(side="left")
-        self._status_text = tk.Label(
-            top_row,
-            text="Trạng thái: Màn hình gốc (Native)",
-            font=FONT_SECTION,
-            fg=TEXT_PRIMARY,
-            bg=BG_SURFACE,
+        # Preset Card
+        preset_card = self._reg_fluent(
+            FluentSettingsCard(
+                body,
+                p,
+                self.fonts,
+                title="Preset True Stretched",
+                description="Chọn nhanh tỉ lệ chuẩn hoặc đồng bộ custom resolution từ NVIDIA Control Panel.",
+                icon=ICONS["settings"],
+                bg_outer=p.bg_content,
+            ),
+            "bg_content",
         )
-        self._status_text.pack(side="left", padx=(6, 0))
-
-        self._toggle_btn = tk.Button(
-            hero_in,
-            text="Bật True Stretched",
-            font=("Bahnschrift", 12, "bold"),
-            fg=TEXT_PRIMARY,
-            bg=ACCENT_CRIMSON,
-            activebackground=ACCENT_CRIMSON_HOVER,
-            activeforeground=TEXT_PRIMARY,
-            relief="flat",
-            pady=9,
-            cursor="hand2",
-            command=self._on_toggle_clicked,
-        )
-        self._toggle_btn.pack(fill="x", pady=(10, 8))
-
-        tk.Checkbutton(
-            hero_in,
-            text="Tự động bật/tắt khi mở & thoát Valorant (Auto-Watch)",
-            variable=self.var_auto_watch,
-            command=self._on_auto_watch_toggled,
-            font=FONT_BODY,
-            fg=TEXT_MUTED,
-            bg=BG_SURFACE,
-            selectcolor=BG_ELEVATED,
-            activebackground=BG_SURFACE,
-            activeforeground=TEXT_PRIMARY,
-        ).pack(anchor="w")
-
-        # 2. Display & Profile Config
-        disp = self._panel(parent, fill="x", pady=(0, 10))
-        disp_in = tk.Frame(disp, bg=BG_SURFACE, padx=16, pady=12)
-        disp_in.pack(fill="x")
-
-        hdr = tk.Frame(disp_in, bg=BG_SURFACE)
-        hdr.pack(fill="x", pady=(0, 6))
-        tk.Label(hdr, text="Cấu hình màn hình & độ phân giải", font=FONT_SECTION, fg=TEXT_PRIMARY, bg=BG_SURFACE).pack(side="left")
-        tk.Button(
-            hdr,
-            text="Làm mới",
-            font=FONT_BODY,
-            fg=TEXT_MUTED,
-            bg=BG_ELEVATED,
-            relief="flat",
-            padx=8,
-            pady=2,
-            cursor="hand2",
-            command=lambda: self._refresh_monitors(apply_saved_prefs=False),
-        ).pack(side="right")
-
-        tk.Label(disp_in, text="Màn hình mục tiêu", font=FONT_BODY, fg=TEXT_MUTED, bg=BG_SURFACE).pack(anchor="w")
-        self._mon_combo = ttk.Combobox(disp_in, textvariable=self.var_monitor, state="readonly")
-        self._mon_combo.pack(fill="x", pady=(2, 8))
-        self._mon_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_monitor_changed(preserve_custom=False))
-
-        preset_hdr = tk.Frame(disp_in, bg=BG_SURFACE)
-        preset_hdr.pack(fill="x")
-        tk.Label(preset_hdr, text="Preset True Stretched", font=FONT_BODY, fg=TEXT_MUTED, bg=BG_SURFACE).pack(side="left")
-        tk.Button(
-            preset_hdr,
-            text="Cập nhật từ NVIDIA",
-            font=FONT_BODY,
-            fg=ACCENT_SAFE,
-            bg=BG_ELEVATED,
-            relief="flat",
-            padx=7,
-            pady=1,
-            cursor="hand2",
-            command=self._sync_nvidia_profiles,
-        ).pack(side="right", padx=(5, 0))
-        tk.Button(
-            preset_hdr,
-            text="+ Lưu preset",
-            font=FONT_BODY,
-            fg=ACCENT_SAFE,
-            bg=BG_ELEVATED,
-            relief="flat",
-            padx=7,
-            pady=1,
-            cursor="hand2",
-            command=self._save_custom_preset,
-        ).pack(side="right")
-        tk.Button(
-            preset_hdr,
-            text="Xóa preset",
-            font=FONT_BODY,
-            fg=TEXT_MUTED,
-            bg=BG_ELEVATED,
-            relief="flat",
-            padx=7,
-            pady=1,
-            cursor="hand2",
-            command=self._delete_custom_preset,
-        ).pack(side="right", padx=(0, 5))
-
-        self._preset_combo = ttk.Combobox(disp_in, textvariable=self.var_preset, state="readonly")
-        self._preset_combo.pack(fill="x", pady=(3, 8))
+        preset_card.pack(fill="x", pady=(0, 6))
+        self._preset_combo = ttk.Combobox(preset_card.control_frame, textvariable=self.var_preset, state="readonly", width=30, style="Fluent.TCombobox")
+        self._preset_combo.pack(side="left", padx=(0, 6))
         self._preset_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_preset_changed())
 
-        grid = tk.Frame(disp_in, bg=BG_SURFACE)
-        grid.pack(fill="x", pady=(0, 8))
+        self._reg_fluent(
+            FluentButton(
+                preset_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                text="Lưu preset",
+                icon=ICONS["add"],
+                command=self._save_custom_preset,
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
+        ).pack(side="left", padx=(0, 4))
+        self._reg_fluent(
+            FluentButton(
+                preset_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                text="",
+                icon=ICONS["delete"],
+                variant="subtle",
+                command=self._delete_custom_preset,
+                bg_surface=p.card_bg,
+                min_width=34,
+                padx=6,
+            ),
+            "card_bg",
+        ).pack(side="left")
 
-        tk.Label(grid, text="Rộng (px)", font=FONT_BODY, fg=TEXT_MUTED, bg=BG_SURFACE).grid(row=0, column=0, sticky="w")
-        tk.Label(grid, text="Cao (px)", font=FONT_BODY, fg=TEXT_MUTED, bg=BG_SURFACE).grid(row=0, column=1, sticky="w", padx=(10, 0))
-        tk.Label(grid, text="Tần số quét (Hz)", font=FONT_BODY, fg=TEXT_MUTED, bg=BG_SURFACE).grid(row=0, column=2, sticky="w", padx=(10, 0))
+        # Custom Dimensions & Hz Expander (expanded by default)
+        dim_exp = self._reg_fluent(
+            FluentExpander(
+                body,
+                p,
+                self.fonts,
+                self.animator,
+                title="Thông số tùy chỉnh & Tần số quét",
+                description="Chỉnh thủ công chiều rộng, chiều cao và Hz mục tiêu (chặn overclock theo EDID).",
+                icon=ICONS["bolt"],
+                expanded=True,
+                bg_outer=p.bg_content,
+            ),
+            "bg_content",
+        )
+        dim_exp.pack(fill="x", pady=(0, 10))
+        dbody = dim_exp.content
 
-        e_w = tk.Entry(grid, textvariable=self.var_custom_w, width=9, font=FONT_MONO, bg=BG_ELEVATED, fg=TEXT_PRIMARY, insertbackground=TEXT_PRIMARY, relief="flat")
-        e_w.grid(row=1, column=0, sticky="w", pady=(2, 0), ipady=4)
+        grid = self._reg_frame(tk.Frame(dbody, bg=p.card_bg_secondary), "card_bg_secondary")
+        grid.pack(fill="x", pady=(0, 10))
+
+        self._reg_label(tk.Label(grid, text="Chiều rộng (px)", font=self.fonts.caption, fg=p.text_secondary, bg=p.card_bg_secondary), "card_bg_secondary", "text_secondary").grid(row=0, column=0, sticky="w")
+        self._reg_label(tk.Label(grid, text="Chiều cao (px)", font=self.fonts.caption, fg=p.text_secondary, bg=p.card_bg_secondary), "card_bg_secondary", "text_secondary").grid(row=0, column=1, sticky="w", padx=(14, 0))
+        self._reg_label(tk.Label(grid, text="Tần số quét (Hz)", font=self.fonts.caption, fg=p.text_secondary, bg=p.card_bg_secondary), "card_bg_secondary", "text_secondary").grid(row=0, column=2, sticky="w", padx=(14, 0))
+
+        e_w = tk.Entry(
+            grid,
+            textvariable=self.var_custom_w,
+            width=11,
+            font=self.fonts.mono,
+            bg=p.control_input_bg,
+            fg=p.text_primary,
+            insertbackground=p.text_primary,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=p.control_border,
+            highlightcolor=p.accent,
+        )
+        e_w.grid(row=1, column=0, sticky="w", pady=(4, 0), ipady=5)
         e_w.bind("<KeyRelease>", lambda _e: self._on_custom_dim_changed())
+        self._themed_entries.append(e_w)
 
-        e_h = tk.Entry(grid, textvariable=self.var_custom_h, width=9, font=FONT_MONO, bg=BG_ELEVATED, fg=TEXT_PRIMARY, insertbackground=TEXT_PRIMARY, relief="flat")
-        e_h.grid(row=1, column=1, sticky="w", padx=(10, 0), pady=(2, 0), ipady=4)
+        e_h = tk.Entry(
+            grid,
+            textvariable=self.var_custom_h,
+            width=11,
+            font=self.fonts.mono,
+            bg=p.control_input_bg,
+            fg=p.text_primary,
+            insertbackground=p.text_primary,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=p.control_border,
+            highlightcolor=p.accent,
+        )
+        e_h.grid(row=1, column=1, sticky="w", padx=(14, 0), pady=(4, 0), ipady=5)
         e_h.bind("<KeyRelease>", lambda _e: self._on_custom_dim_changed())
+        self._themed_entries.append(e_h)
 
         self._hz_spin = tk.Spinbox(
             grid,
             from_=60,
             to=540,
             textvariable=self.var_target_hz,
-            width=7,
-            font=FONT_MONO,
-            bg=BG_ELEVATED,
-            fg=ACCENT_SAFE,
-            buttonbackground=BORDER,
+            width=8,
+            font=self.fonts.mono,
+            bg=p.control_input_bg,
+            fg=p.text_primary,
+            buttonbackground=p.control_bg,
+            insertbackground=p.text_primary,
             relief="flat",
+            highlightthickness=1,
+            highlightbackground=p.control_border,
+            highlightcolor=p.accent,
             command=self._redraw_preview,
         )
-        self._hz_spin.grid(row=1, column=2, sticky="w", padx=(10, 0), pady=(2, 0), ipady=3)
+        self._hz_spin.grid(row=1, column=2, sticky="w", padx=(14, 0), pady=(4, 0), ipady=4)
         self._hz_spin.bind("<KeyRelease>", lambda _e: self._redraw_preview())
+        self._themed_spinboxes.append(self._hz_spin)
 
-        tk.Label(
-            grid,
-            textvariable=self.var_max_hz_label,
-            font=FONT_MONO,
-            fg=ACCENT_SAFE,
-            bg=BG_SURFACE,
-        ).grid(row=1, column=3, sticky="w", padx=(12, 0))
+        self._reg_label(
+            tk.Label(grid, textvariable=self.var_max_hz_label, font=self.fonts.mono, fg=p.success_fg, bg=p.card_bg_secondary),
+            "card_bg_secondary",
+            "success_fg",
+        ).grid(row=1, column=3, sticky="w", padx=(16, 0), pady=(4, 0))
 
-        tk.Checkbutton(
-            disp_in,
-            text="Tự động quét & chọn Max Hz an toàn (không OC) cho FPS",
-            variable=self.var_auto_max_hz,
-            command=self._on_auto_max_hz_toggled,
-            font=FONT_BODY,
-            fg=ACCENT_SAFE,
-            bg=BG_SURFACE,
-            selectcolor=BG_ELEVATED,
-            activebackground=BG_SURFACE,
-            activeforeground=ACCENT_SAFE,
-        ).pack(anchor="w", pady=(0, 4))
+        self._reg_fluent(
+            FluentButton(
+                grid,
+                p,
+                self.fonts,
+                self.animator,
+                text="Quét Max Hz",
+                icon=ICONS["refresh"],
+                command=self._scan_and_apply_max_hz,
+                bg_surface=p.card_bg_secondary,
+            ),
+            "card_bg_secondary",
+        ).grid(row=1, column=4, sticky="w", padx=(14, 0), pady=(4, 0))
 
-        action_row = tk.Frame(disp_in, bg=BG_SURFACE)
-        action_row.pack(fill="x", pady=(2, 0))
-
-        self._create_nv_btn = tk.Button(
-            action_row,
-            text="Tạo profile NVIDIA",
-            font=FONT_BODY_BOLD,
-            fg=TEXT_PRIMARY,
-            bg=ACCENT_CRIMSON,
-            activebackground=ACCENT_CRIMSON_HOVER,
-            activeforeground=TEXT_PRIMARY,
-            relief="flat",
-            padx=10,
-            pady=4,
-            cursor="hand2",
-            command=self._create_nvidia_profile_now,
-        )
-        self._create_nv_btn.pack(side="left")
-
-        tk.Button(
-            action_row,
-            text="Quét Max Hz",
-            font=FONT_BODY_BOLD,
-            fg=ACCENT_SAFE,
-            bg=BG_ELEVATED,
-            relief="flat",
-            padx=10,
-            pady=4,
-            cursor="hand2",
-            command=self._scan_and_apply_max_hz,
-        ).pack(side="left", padx=(8, 0))
-
-        tk.Button(
-            action_row,
-            text="Kiểm tra hệ thống",
-            font=FONT_BODY_BOLD,
-            fg=TEXT_PRIMARY,
-            bg=BG_ELEVATED,
-            relief="flat",
-            padx=10,
-            pady=4,
-            cursor="hand2",
-            command=self._run_diagnostics,
-        ).pack(side="left", padx=(8, 0))
-
-        tk.Button(
-            action_row,
-            text="Mở NVIDIA Control Panel",
-            font=FONT_BODY,
-            fg=TEXT_MUTED,
-            bg=BG_ELEVATED,
-            relief="flat",
-            padx=10,
-            pady=4,
-            cursor="hand2",
-            command=NvidiaController.open_nvidia_control_panel,
-        ).pack(side="left", padx=(8, 0))
-
-        # 3. Pipeline Steps & Granular Settings
-        steps = self._panel(parent, fill="both", expand=True)
-        steps_in = tk.Frame(steps, bg=BG_SURFACE, padx=16, pady=12)
-        steps_in.pack(fill="both", expand=True)
-
-        shdr = tk.Frame(steps_in, bg=BG_SURFACE)
-        shdr.pack(fill="x", pady=(0, 6))
-        tk.Label(shdr, text="Quy trình & Tùy chỉnh từng bước", font=FONT_SECTION, fg=TEXT_PRIMARY, bg=BG_SURFACE).pack(side="left")
-        tk.Button(
-            shdr,
-            text="Mặc định",
-            font=FONT_BODY,
-            fg=TEXT_MUTED,
-            bg=BG_ELEVATED,
-            relief="flat",
-            padx=7,
-            pady=1,
-            cursor="hand2",
-            command=self._reset_preferences,
+        hz_opt_row = self._reg_frame(tk.Frame(dbody, bg=p.card_bg_secondary), "card_bg_secondary")
+        hz_opt_row.pack(fill="x", pady=(4, 0))
+        self._reg_label(
+            tk.Label(
+                hz_opt_row,
+                text="Tự động quét & chọn Max Hz an toàn (không OC) cho FPS",
+                font=self.fonts.body,
+                fg=p.text_primary,
+                bg=p.card_bg_secondary,
+            ),
+            "card_bg_secondary",
+            "text_primary",
+        ).pack(side="left")
+        self._reg_fluent(
+            FluentToggleSwitch(
+                hz_opt_row,
+                p,
+                self.fonts,
+                self.animator,
+                variable=self.var_auto_max_hz,
+                command=self._on_auto_max_hz_toggled,
+                bg_surface=p.card_bg_secondary,
+            ),
+            "card_bg_secondary",
         ).pack(side="right")
 
-        step_defs = [
-            ("backup", "0. Lưu backup trạng thái ban đầu (bắt buộc)", None),
-            ("nvidia_res", "1. Tạo profile NVIDIA & giữ Hz an toàn", self.var_step_nvidia_res),
-            ("nvidia_scale", "2. NVIDIA Scaling: Full-screen trên GPU", self.var_step_nvidia_scale),
-            ("valorant_ini", "3. Chỉnh Valorant: Windowed Fullscreen + Fill", self.var_step_valorant_ini),
-            ("win_res", "4. Đổi độ phân giải Windows & ổn định Hz", self.var_step_win_res),
-            ("mon_driver", "5. Tắt PnP Monitor Driver của màn hình chọn", self.var_step_mon_driver),
-            ("mouse_accel", "6. Chuột: Chỉnh Enhance pointer precision", self.var_step_mouse_accel),
-        ]
+        # NVIDIA Tools Section
+        self._section_heading(body, "Công cụ NVIDIA & Hệ thống")
 
-        for key, label_txt, var in step_defs:
-            row = tk.Frame(steps_in, bg=BG_SURFACE)
-            row.pack(fill="x", pady=1)
+        nv_create_card = self._reg_fluent(
+            FluentSettingsCard(
+                body,
+                p,
+                self.fonts,
+                title="Tạo profile Custom Resolution trên NVIDIA",
+                description="Ghi trực tiếp độ phân giải mục tiêu vào driver NVIDIA bằng NVAPI (CVT-RB).",
+                icon=ICONS["add"],
+                bg_outer=p.bg_content,
+            ),
+            "bg_content",
+        )
+        nv_create_card.pack(fill="x", pady=(0, 6))
+        self._create_nv_btn = self._reg_fluent(
+            FluentButton(
+                nv_create_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                text="Tạo profile NVIDIA",
+                variant="accent",
+                command=self._create_nvidia_profile_now,
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
+        )
+        self._create_nv_btn.pack(side="right")
+
+        nv_sync_card = self._reg_fluent(
+            FluentSettingsCard(
+                body,
+                p,
+                self.fonts,
+                title="Đồng bộ preset từ NVIDIA Control Panel",
+                description="Đọc các Custom Resolution bạn đã tạo thủ công trong NVIDIA Control Panel.",
+                icon=ICONS["refresh"],
+                bg_outer=p.bg_content,
+            ),
+            "bg_content",
+        )
+        nv_sync_card.pack(fill="x", pady=(0, 6))
+        self._reg_fluent(
+            FluentButton(
+                nv_sync_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                text="Cập nhật từ NVIDIA",
+                command=self._sync_nvidia_profiles,
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
+        ).pack(side="right")
+
+        diag_card = self._reg_fluent(
+            FluentSettingsCard(
+                body,
+                p,
+                self.fonts,
+                title="Kiểm tra hệ thống (Pre-flight Dry Run)",
+                description="Kiểm tra quyền Admin, NVAPI, trạng thái PnP driver và cấu hình Valorant mà không thay đổi máy.",
+                icon=ICONS["diagnostic"],
+                bg_outer=p.bg_content,
+            ),
+            "bg_content",
+        )
+        diag_card.pack(fill="x", pady=(0, 6))
+        self._reg_fluent(
+            FluentButton(
+                diag_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                text="Kiểm tra hệ thống",
+                command=self._run_diagnostics,
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
+        ).pack(side="right")
+
+        nvcp_card = self._reg_fluent(
+            FluentSettingsCard(
+                body,
+                p,
+                self.fonts,
+                title="Mở NVIDIA Control Panel",
+                description="Tạo độ phân giải thủ công hoặc kiểm tra Adjust desktop size and position.",
+                icon=ICONS["external"],
+                on_click=NvidiaController.open_nvidia_control_panel,
+                animator=self.animator,
+                bg_outer=p.bg_content,
+            ),
+            "bg_content",
+        )
+        nvcp_card.pack(fill="x", pady=(0, 6))
+
+    # --- Page 3: Quy trình & An toàn ---
+
+    def _build_page_pipeline(self) -> None:
+        p = self.palette
+        body = self._create_scrollable_page(
+            "pipeline",
+            "Quy trình & An toàn",
+            "Bật/tắt từng bước thực thi, chỉnh Scaling, chuột và cơ chế xác nhận tự động khôi phục.",
+        )
+        hr = self._page_scrolls["pipeline"]._header_right  # type: ignore[attr-defined]
+        self._reg_fluent(
+            FluentButton(
+                hr,
+                p,
+                self.fonts,
+                self.animator,
+                text="Đặt lại mặc định",
+                icon=ICONS["reset"],
+                command=self._reset_preferences,
+                bg_surface=p.bg_content,
+            ),
+            "bg_content",
+        ).pack(side="right", pady=(6, 0))
+
+        self._section_heading(body, "Các bước kích hoạt (0–6)", pady=(0, 6))
+
+        step_vars: Dict[str, Optional[tk.BooleanVar]] = {
+            "backup": None,
+            "nvidia_res": self.var_step_nvidia_res,
+            "nvidia_scale": self.var_step_nvidia_scale,
+            "valorant_ini": self.var_step_valorant_ini,
+            "win_res": self.var_step_win_res,
+            "mon_driver": self.var_step_mon_driver,
+            "mouse_accel": self.var_step_mouse_accel,
+        }
+
+        for key, title, desc, icon_name in STEP_DEFINITIONS:
+            sc = self._reg_fluent(
+                FluentSettingsCard(
+                    body,
+                    p,
+                    self.fonts,
+                    title=title,
+                    description=desc,
+                    icon=ICONS[icon_name],
+                    bg_outer=p.bg_content,
+                    pady=11,
+                ),
+                "bg_content",
+            )
+            sc.pack(fill="x", pady=(0, 5))
+
+            badge = self._reg_fluent(
+                FluentStatusBadge(sc.control_frame, p, self.fonts, status="pending", detail="Chờ", bg_surface=p.card_bg),
+                "card_bg",
+            )
+            badge.pack(side="left", padx=(0, 12))
+            self._step_badges[key].append(badge)
+
+            var = step_vars.get(key)
             if var is not None:
-                tk.Checkbutton(
-                    row,
-                    text=label_txt,
-                    variable=var,
-                    command=self._persist_preferences,
-                    font=FONT_BODY,
-                    fg=TEXT_PRIMARY,
-                    bg=BG_SURFACE,
-                    selectcolor=BG_ELEVATED,
-                    activebackground=BG_SURFACE,
-                    activeforeground=TEXT_PRIMARY,
-                ).pack(side="left")
+                self._reg_fluent(
+                    FluentToggleSwitch(
+                        sc.control_frame,
+                        p,
+                        self.fonts,
+                        self.animator,
+                        variable=var,
+                        command=self._persist_preferences,
+                        show_label=False,
+                        bg_surface=p.card_bg,
+                    ),
+                    "card_bg",
+                ).pack(side="right")
             else:
-                tk.Label(row, text=f"  {label_txt}", font=FONT_BODY, fg=TEXT_MUTED, bg=BG_SURFACE).pack(side="left")
+                self._reg_label(
+                    tk.Label(sc.control_frame, text="Bắt buộc", font=self.fonts.caption, fg=p.text_tertiary, bg=p.card_bg),
+                    "card_bg",
+                    "text_tertiary",
+                ).pack(side="right", padx=(6, 4))
 
-            badge = tk.Label(row, text="Chờ", font=FONT_MONO, fg=TEXT_MUTED, bg=BG_ELEVATED, padx=6, pady=1)
-            badge.pack(side="right")
-            self._step_badges[key] = badge
+        self._section_heading(body, "Tùy chỉnh NVIDIA Scaling & Chuột")
 
-        sep = tk.Frame(steps_in, bg=BORDER, height=1)
-        sep.pack(fill="x", pady=6)
-
-        scale_row = tk.Frame(steps_in, bg=BG_SURFACE)
-        scale_row.pack(fill="x", pady=(0, 4))
-        tk.Label(
-            scale_row,
-            text="Perform scaling on:",
-            font=FONT_BODY,
-            fg=TEXT_MUTED,
-            bg=BG_SURFACE,
-        ).pack(side="left")
+        scale_card = self._reg_fluent(
+            FluentSettingsCard(
+                body,
+                p,
+                self.fonts,
+                title="Perform scaling on",
+                description="Chọn GPU để kéo giãn đầy màn hình (Full-screen Stretched) không viền đen.",
+                icon=ICONS["display"],
+                bg_outer=p.bg_content,
+            ),
+            "bg_content",
+        )
+        scale_card.pack(fill="x", pady=(0, 6))
         self._scaling_combo = ttk.Combobox(
-            scale_row,
+            scale_card.control_frame,
             textvariable=self.var_scaling_performer,
             values=["GPU (Full-screen Stretched)", "Display (Màn hình tự scale)"],
             state="readonly",
             width=26,
+            style="Fluent.TCombobox",
         )
-        self._scaling_combo.pack(side="left", padx=(8, 6))
+        self._scaling_combo.pack(side="left", padx=(0, 8))
         self._scaling_combo.bind("<<ComboboxSelected>>", lambda _e: self._persist_preferences())
-        tk.Button(
-            scale_row,
-            text="Áp dụng ngay",
-            font=FONT_BODY,
-            fg=ACCENT_SAFE,
-            bg=BG_ELEVATED,
-            relief="flat",
-            padx=8,
-            pady=1,
-            cursor="hand2",
-            command=self._apply_scaling_now,
+        self._reg_fluent(
+            FluentButton(
+                scale_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                text="Áp dụng ngay",
+                command=self._apply_scaling_now,
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
         ).pack(side="left")
 
-        mouse_row = tk.Frame(steps_in, bg=BG_SURFACE)
-        mouse_row.pack(fill="x", pady=(0, 4))
-        tk.Label(
-            mouse_row,
-            text="Enhance pointer precision:",
-            font=FONT_BODY,
-            fg=TEXT_MUTED,
-            bg=BG_SURFACE,
-        ).pack(side="left")
+        mouse_card = self._reg_fluent(
+            FluentSettingsCard(
+                body,
+                p,
+                self.fonts,
+                title="Enhance pointer precision",
+                description="Tắt gia tốc chuột Windows để giữ cảm giác aim 1:1 chuẩn FPS.",
+                icon=ICONS["mouse"],
+                bg_outer=p.bg_content,
+            ),
+            "bg_content",
+        )
+        mouse_card.pack(fill="x", pady=(0, 6))
         self._mouse_combo = ttk.Combobox(
-            mouse_row,
+            mouse_card.control_frame,
             textvariable=self.var_enhance_pointer_precision,
             values=["Tắt (Khuyên dùng cho FPS)", "Bật"],
             state="readonly",
-            width=23,
+            width=24,
+            style="Fluent.TCombobox",
         )
-        self._mouse_combo.pack(side="left", padx=(8, 6))
+        self._mouse_combo.pack(side="left", padx=(0, 8))
         self._mouse_combo.bind("<<ComboboxSelected>>", lambda _e: self._persist_preferences())
-        tk.Button(
-            mouse_row,
-            text="Áp dụng ngay",
-            font=FONT_BODY,
-            fg=ACCENT_SAFE,
-            bg=BG_ELEVATED,
-            relief="flat",
-            padx=8,
-            pady=1,
-            cursor="hand2",
-            command=self._apply_mouse_precision_now,
+        self._reg_fluent(
+            FluentButton(
+                mouse_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                text="Áp dụng ngay",
+                command=self._apply_mouse_precision_now,
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
         ).pack(side="left")
 
-        tk.Checkbutton(
-            steps_in,
-            text="Chặn vượt ngưỡng Max Safe Hz (không overclock)",
-            variable=self.var_enforce_safe_hz,
-            command=self._on_safe_hz_toggled,
-            font=FONT_BODY,
-            fg=TEXT_MUTED,
-            bg=BG_SURFACE,
-            selectcolor=BG_ELEVATED,
-            activebackground=BG_SURFACE,
-        ).pack(anchor="w")
+        self._section_heading(body, "An toàn & Khôi phục")
 
-        tk.Checkbutton(
-            steps_in,
-            text="Kiểm tra CDS_TEST trước khi áp dụng độ phân giải",
-            variable=self.var_test_mode,
-            command=self._persist_preferences,
-            font=FONT_BODY,
-            fg=TEXT_MUTED,
-            bg=BG_SURFACE,
-            selectcolor=BG_ELEVATED,
-            activebackground=BG_SURFACE,
-        ).pack(anchor="w")
+        safe_hz_card = self._reg_fluent(
+            FluentSettingsCard(
+                body,
+                p,
+                self.fonts,
+                title="Chặn vượt ngưỡng Max Safe Hz (không overclock)",
+                description="Giới hạn tần số quét tối đa theo dữ liệu EDID/DisplayID của màn hình.",
+                icon=ICONS["shield"],
+                bg_outer=p.bg_content,
+            ),
+            "bg_content",
+        )
+        safe_hz_card.pack(fill="x", pady=(0, 6))
+        self._reg_fluent(
+            FluentToggleSwitch(
+                safe_hz_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                variable=self.var_enforce_safe_hz,
+                command=self._on_safe_hz_toggled,
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
+        ).pack(side="right")
 
-        timeout_row = tk.Frame(steps_in, bg=BG_SURFACE)
-        timeout_row.pack(fill="x")
-        tk.Checkbutton(
-            timeout_row,
-            text="Xác nhận an toàn (tự khôi phục sau:",
-            variable=self.var_confirm_timeout,
-            command=self._persist_preferences,
-            font=FONT_BODY,
-            fg=TEXT_MUTED,
-            bg=BG_SURFACE,
-            selectcolor=BG_ELEVATED,
-            activebackground=BG_SURFACE,
-        ).pack(side="left")
-        tk.Spinbox(
-            timeout_row,
+        cds_card = self._reg_fluent(
+            FluentSettingsCard(
+                body,
+                p,
+                self.fonts,
+                title="Kiểm tra CDS_TEST trước khi áp dụng độ phân giải",
+                description="Thử nghiệm tính hợp lệ của chế độ hiển thị bằng Win32 API trước khi chuyển đổi thật.",
+                icon=ICONS["check"],
+                bg_outer=p.bg_content,
+            ),
+            "bg_content",
+        )
+        cds_card.pack(fill="x", pady=(0, 6))
+        self._reg_fluent(
+            FluentToggleSwitch(
+                cds_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                variable=self.var_test_mode,
+                command=self._persist_preferences,
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
+        ).pack(side="right")
+
+        timeout_card = self._reg_fluent(
+            FluentSettingsCard(
+                body,
+                p,
+                self.fonts,
+                title="Xác nhận an toàn (Auto-Rollback)",
+                description="Hiển thị hộp thoại đếm ngược (5–60 giây) và tự động khôi phục nếu màn hình không hiển thị.",
+                icon=ICONS["restore"],
+                bg_outer=p.bg_content,
+            ),
+            "bg_content",
+        )
+        timeout_card.pack(fill="x", pady=(0, 6))
+        sec_spin = tk.Spinbox(
+            timeout_card.control_frame,
             from_=5,
             to=60,
             textvariable=self.var_confirm_seconds,
             width=4,
-            font=FONT_MONO,
-            bg=BG_ELEVATED,
-            fg=TEXT_PRIMARY,
-            buttonbackground=BORDER,
+            font=self.fonts.mono,
+            bg=p.control_input_bg,
+            fg=p.text_primary,
+            buttonbackground=p.control_bg,
+            insertbackground=p.text_primary,
             relief="flat",
-            command=self._persist_preferences,
-        ).pack(side="left", padx=4)
-        tk.Label(timeout_row, text="giây)", font=FONT_BODY, fg=TEXT_MUTED, bg=BG_SURFACE).pack(side="left")
-
-    def _build_right_column(self, parent: tk.Frame) -> None:
-        # 1. Live Viewport Geometry Preview
-        prev = self._panel(parent, fill="x", pady=(0, 10))
-        prev_in = tk.Frame(prev, bg=BG_SURFACE, padx=16, pady=12)
-        prev_in.pack(fill="x")
-
-        tk.Label(prev_in, text="Mô phỏng tỉ lệ hiển thị (Viewport Geometry)", font=FONT_SECTION, fg=TEXT_PRIMARY, bg=BG_SURFACE).pack(anchor="w", pady=(0, 8))
-
-        self._preview_canvas = tk.Canvas(
-            prev_in,
-            height=180,
-            bg=BG_CANVAS,
-            highlightbackground=BORDER,
             highlightthickness=1,
+            highlightbackground=p.control_border,
+            highlightcolor=p.accent,
+            command=self._persist_preferences,
         )
-        self._preview_canvas.pack(fill="x")
-        self._preview_canvas.bind("<Configure>", lambda _e: self._redraw_preview())
-
-        self._preview_meta = tk.Label(
-            prev_in,
-            text="",
-            font=FONT_MONO,
-            fg=TEXT_MUTED,
-            bg=BG_SURFACE,
-            anchor="w",
-        )
-        self._preview_meta.pack(fill="x", pady=(6, 0))
-
-        # 2. Valorant Profiles & Custom Config Path
-        val_panel = self._panel(parent, fill="x", pady=(0, 10))
-        val_in = tk.Frame(val_panel, bg=BG_SURFACE, padx=16, pady=12)
-        val_in.pack(fill="x")
-
-        vhdr = tk.Frame(val_in, bg=BG_SURFACE)
-        vhdr.pack(fill="x")
-        tk.Label(vhdr, text="Cấu hình tài khoản Valorant", font=FONT_SECTION, fg=TEXT_PRIMARY, bg=BG_SURFACE).pack(side="left")
-        tk.Button(
-            vhdr,
-            text="Quét lại",
-            font=FONT_BODY,
-            fg=TEXT_MUTED,
-            bg=BG_ELEVATED,
-            relief="flat",
-            padx=8,
-            pady=2,
-            cursor="hand2",
-            command=self._refresh_valorant_profiles,
+        sec_spin.pack(side="left", padx=(0, 4), ipady=2)
+        self._themed_spinboxes.append(sec_spin)
+        self._reg_label(
+            tk.Label(timeout_card.control_frame, text="giây", font=self.fonts.caption, fg=p.text_secondary, bg=p.card_bg),
+            "card_bg",
+            "text_secondary",
+        ).pack(side="left", padx=(0, 12))
+        self._reg_fluent(
+            FluentToggleSwitch(
+                timeout_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                variable=self.var_confirm_timeout,
+                command=self._persist_preferences,
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
         ).pack(side="right")
-        tk.Button(
-            vhdr,
-            text="Chọn thư mục...",
-            font=FONT_BODY,
-            fg=TEXT_MUTED,
-            bg=BG_ELEVATED,
-            relief="flat",
-            padx=8,
-            pady=2,
-            cursor="hand2",
-            command=self._browse_valorant_dir,
-        ).pack(side="right", padx=(0, 6))
 
-        self._val_info_label = tk.Label(
-            val_in,
-            text="Đang quét...",
-            font=FONT_MONO,
-            fg=TEXT_MUTED,
-            bg=BG_SURFACE,
-            anchor="w",
-            justify="left",
+    # --- Page 4: Tài khoản Valorant ---
+
+    def _build_page_valorant(self) -> None:
+        p = self.palette
+        body = self._create_scrollable_page(
+            "valorant",
+            "Tài khoản Valorant",
+            "Quản lý thư mục cấu hình GameUserSettings.ini, đặt tên gợi nhớ cho từng tài khoản và Display Mode.",
         )
-        self._val_info_label.pack(fill="x", pady=(6, 6))
 
-        prof_row = tk.Frame(val_in, bg=BG_SURFACE)
-        prof_row.pack(fill="x")
-        tk.Label(prof_row, text="Profile:", font=FONT_BODY, fg=TEXT_MUTED, bg=BG_SURFACE).pack(side="left")
-        self._val_profile_combo = ttk.Combobox(prof_row, textvariable=self.var_val_profile_filter, state="readonly")
-        self._val_profile_combo.pack(side="left", fill="x", expand=True, padx=(8, 6))
+        self._val_infobar = self._reg_fluent(
+            FluentInfoBar(body, p, self.fonts, severity="info", title="Quét profile", message="Đang quét...", bg_outer=p.bg_content),
+            "bg_content",
+        )
+        self._val_infobar.pack(fill="x", pady=(0, 10))
+
+        dir_card = self._reg_fluent(
+            FluentSettingsCard(
+                body,
+                p,
+                self.fonts,
+                title="Thư mục cấu hình Valorant",
+                description="Mặc định tự động quét trong %LOCALAPPDATA%\\VALORANT\\Saved\\Config.",
+                icon=ICONS["folder"],
+                bg_outer=p.bg_content,
+            ),
+            "bg_content",
+        )
+        dir_card.pack(fill="x", pady=(0, 6))
+        self._reg_fluent(
+            FluentButton(
+                dir_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                text="Chọn thư mục...",
+                icon=ICONS["folder"],
+                command=self._browse_valorant_dir,
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
+        ).pack(side="left", padx=(0, 6))
+        self._reg_fluent(
+            FluentButton(
+                dir_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                text="Quét lại",
+                icon=ICONS["refresh"],
+                command=self._refresh_valorant_profiles,
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
+        ).pack(side="left")
+
+        prof_card = self._reg_fluent(
+            FluentSettingsCard(
+                body,
+                p,
+                self.fonts,
+                title="Profile áp dụng",
+                description="Áp dụng cho tất cả tài khoản hoặc chỉ một tài khoản cụ thể.",
+                icon=ICONS["valorant"],
+                bg_outer=p.bg_content,
+            ),
+            "bg_content",
+        )
+        prof_card.pack(fill="x", pady=(0, 6))
+        self._val_profile_combo = ttk.Combobox(
+            prof_card.control_frame,
+            textvariable=self.var_val_profile_filter,
+            state="readonly",
+            width=30,
+            style="Fluent.TCombobox",
+        )
+        self._val_profile_combo.pack(side="left", padx=(0, 8))
         self._val_profile_combo.bind("<<ComboboxSelected>>", lambda _e: self._persist_preferences())
-        tk.Button(
-            prof_row,
-            text="Đặt tên nick...",
-            font=FONT_BODY,
-            fg=ACCENT_SAFE,
-            bg=BG_ELEVATED,
-            relief="flat",
-            padx=8,
-            pady=2,
-            cursor="hand2",
-            command=self._rename_valorant_profile,
-        ).pack(side="right")
+        self._reg_fluent(
+            FluentButton(
+                prof_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                text="Đặt tên nick...",
+                icon=ICONS["edit"],
+                command=self._rename_valorant_profile,
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
+        ).pack(side="left")
 
-        mode_row = tk.Frame(val_in, bg=BG_SURFACE)
-        mode_row.pack(fill="x", pady=(6, 0))
-        tk.Label(mode_row, text="Display Mode (Game):", font=FONT_BODY, fg=TEXT_MUTED, bg=BG_SURFACE).pack(side="left")
+        mode_card = self._reg_fluent(
+            FluentSettingsCard(
+                body,
+                p,
+                self.fonts,
+                title="Display Mode trong game",
+                description="Windowed Fullscreen (1) + Fill là chế độ ổn định nhất cho True Stretched.",
+                icon=ICONS["settings"],
+                bg_outer=p.bg_content,
+            ),
+            "bg_content",
+        )
+        mode_card.pack(fill="x", pady=(0, 6))
         self._val_mode_combo = ttk.Combobox(
-            mode_row,
+            mode_card.control_frame,
             textvariable=self.var_val_display_mode,
             values=[
                 "Windowed Fullscreen (1 - Khuyên dùng)",
@@ -874,68 +1565,303 @@ class TrueStretchedApp(tk.Tk):
                 "Legacy Mode (2)",
             ],
             state="readonly",
+            width=34,
+            style="Fluent.TCombobox",
         )
-        self._val_mode_combo.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        self._val_mode_combo.pack(side="right")
         self._val_mode_combo.bind("<<ComboboxSelected>>", lambda _e: self._persist_preferences())
 
-        # 3. Live Execution Log
-        log_panel = self._panel(parent, fill="both", expand=True)
-        log_in = tk.Frame(log_panel, bg=BG_SURFACE, padx=16, pady=12)
-        log_in.pack(fill="both", expand=True)
+    # --- Page 5: Nhật ký hoạt động (Logs) ---
 
-        lhdr = tk.Frame(log_in, bg=BG_SURFACE)
-        lhdr.pack(fill="x", pady=(0, 8))
-        tk.Label(lhdr, text="Nhật ký hoạt động (Live Log)", font=FONT_SECTION, fg=TEXT_PRIMARY, bg=BG_SURFACE).pack(side="left")
+    def _build_page_logs(self) -> None:
+        p = self.palette
+        page = self._reg_frame(tk.Frame(self._page_host, bg=p.bg_content, padx=28, pady=22), "bg_content")
+        self._page_frames["logs"] = page
 
-        tk.Button(
-            lhdr,
-            text="Xóa log",
-            font=FONT_BODY,
-            fg=TEXT_MUTED,
-            bg=BG_ELEVATED,
+        hdr = self._reg_frame(tk.Frame(page, bg=p.bg_content), "bg_content")
+        hdr.pack(fill="x", pady=(0, 12))
+        left = self._reg_frame(tk.Frame(hdr, bg=p.bg_content), "bg_content")
+        left.pack(side="left")
+        self._reg_label(
+            tk.Label(left, text="Nhật ký hoạt động", font=self.fonts.page_title, fg=p.text_primary, bg=p.bg_content),
+            "bg_content",
+            "text_primary",
+        ).pack(anchor="w")
+        self._reg_label(
+            tk.Label(left, text="Theo dõi trực tiếp các lệnh Win32, NVAPI, PnP và lịch sử các phiên trước.", font=self.fonts.body, fg=p.text_secondary, bg=p.bg_content),
+            "bg_content",
+            "text_secondary",
+        ).pack(anchor="w", pady=(2, 0))
+
+        right = self._reg_frame(tk.Frame(hdr, bg=p.bg_content), "bg_content")
+        right.pack(side="right", anchor="ne", pady=(6, 0))
+        self._reg_fluent(
+            FluentButton(
+                right,
+                p,
+                self.fonts,
+                self.animator,
+                text="Mở thư mục Log",
+                icon=ICONS["folder"],
+                command=lambda: os.startfile(str(get_logs_dir())),
+                bg_surface=p.bg_content,
+            ),
+            "bg_content",
+        ).pack(side="left", padx=(0, 6))
+        self._reg_fluent(
+            FluentButton(
+                right,
+                p,
+                self.fonts,
+                self.animator,
+                text="Xóa log",
+                icon=ICONS["delete"],
+                variant="subtle",
+                command=self._clear_log,
+                bg_surface=p.bg_content,
+            ),
+            "bg_content",
+        ).pack(side="left")
+
+        # Filter bar
+        fbar = self._reg_frame(tk.Frame(page, bg=p.bg_content), "bg_content")
+        fbar.pack(fill="x", pady=(0, 10))
+        for code, lbl in (("ALL", "Tất cả"), ("SUCCESS", "Thành công"), ("WARNING", "Cảnh báo"), ("ERROR", "Lỗi")):
+            btn = self._reg_fluent(
+                FluentButton(
+                    fbar,
+                    p,
+                    self.fonts,
+                    self.animator,
+                    text=lbl,
+                    variant="accent" if code == "ALL" else "standard",
+                    height=28,
+                    padx=12,
+                    command=lambda c=code: self._set_log_filter(c),
+                    bg_surface=p.bg_content,
+                ),
+                "bg_content",
+            )
+            btn.pack(side="left", padx=(0, 6))
+            self._log_filter_btns[code] = btn
+
+        # Full-height Log Card
+        log_card = self._reg_fluent(
+            FluentCard(page, p, radius=6, padx=12, pady=12, bg_outer=p.bg_content, expand_body=True),
+            "bg_content",
+        )
+        log_card.pack(fill="both", expand=True)
+
+        self._log_box = tk.Frame(log_card.body, bg=p.log_bg, highlightbackground=p.card_border, highlightthickness=1)
+        self._log_box.pack(fill="both", expand=True)
+
+        self._log_scrollbar = tk.Scrollbar(
+            self._log_box,
+            bg=p.scrollbar_thumb,
+            troughcolor=p.scrollbar_track,
+            activebackground=p.scrollbar_thumb_hover,
             relief="flat",
-            padx=8,
-            pady=2,
-            cursor="hand2",
-            command=self._clear_log,
-        ).pack(side="right", padx=(6, 0))
-
-        tk.Button(
-            lhdr,
-            text="Mở thư mục Log",
-            font=FONT_BODY,
-            fg=TEXT_MUTED,
-            bg=BG_ELEVATED,
-            relief="flat",
-            padx=8,
-            pady=2,
-            cursor="hand2",
-            command=lambda: os.startfile(str(get_logs_dir())),
-        ).pack(side="right")
-
-        log_box = tk.Frame(log_in, bg=BG_CANVAS, highlightbackground=BORDER, highlightthickness=1)
-        log_box.pack(fill="both", expand=True)
+            bd=0,
+            width=10,
+        )
+        self._log_scrollbar.pack(side="right", fill="y")
 
         self._log_text = tk.Text(
-            log_box,
-            bg=BG_CANVAS,
-            fg=TEXT_PRIMARY,
-            font=FONT_MONO,
+            self._log_box,
+            bg=p.log_bg,
+            fg=p.text_primary,
+            font=self.fonts.mono,
             relief="flat",
             wrap="word",
             state="disabled",
-            padx=10,
-            pady=8,
+            padx=12,
+            pady=10,
+            insertbackground=p.text_primary,
+            yscrollcommand=self._log_scrollbar.set,
         )
-        scroll = tk.Scrollbar(log_box, command=self._log_text.yview)
-        self._log_text.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
         self._log_text.pack(side="left", fill="both", expand=True)
+        self._log_scrollbar.configure(command=self._log_text.yview)
 
-        self._log_text.tag_configure("INFO", foreground=TEXT_MUTED)
-        self._log_text.tag_configure("SUCCESS", foreground=ACCENT_SAFE)
-        self._log_text.tag_configure("WARNING", foreground=ACCENT_WARN)
-        self._log_text.tag_configure("ERROR", foreground=ACCENT_CRIMSON)
+        self._log_text.tag_configure("INFO", foreground=p.log_info)
+        self._log_text.tag_configure("SUCCESS", foreground=p.log_success)
+        self._log_text.tag_configure("WARNING", foreground=p.log_warning)
+        self._log_text.tag_configure("ERROR", foreground=p.log_error)
+
+    # --- Page 6: Giao diện & Hệ thống ---
+
+    def _build_page_appearance(self) -> None:
+        p = self.palette
+        body = self._create_scrollable_page(
+            "appearance",
+            "Giao diện & Hệ thống",
+            "Tùy chỉnh chế độ Sáng/Tối theo chuẩn Windows 11, hiệu ứng chuyển động và quản trị.",
+        )
+
+        self._section_heading(body, "Chế độ màu sắc", pady=(0, 6))
+
+        theme_card = self._reg_fluent(FluentCard(body, p, radius=6, padx=18, pady=16, bg_outer=p.bg_content), "bg_content")
+        theme_card.pack(fill="x", pady=(0, 10))
+        self._reg_label(
+            tk.Label(theme_card.body, text="Chọn giao diện hiển thị", font=self.fonts.body_strong, fg=p.text_primary, bg=p.card_bg, anchor="w"),
+            "card_bg",
+            "text_primary",
+        ).pack(fill="x", pady=(0, 2))
+        self._reg_label(
+            tk.Label(
+                theme_card.body,
+                text="Tự động đồng bộ theo Windows Settings hoặc chọn cố định Sáng / Tối.",
+                font=self.fonts.caption,
+                fg=p.text_secondary,
+                bg=p.card_bg,
+                anchor="w",
+            ),
+            "card_bg",
+            "text_secondary",
+        ).pack(fill="x", pady=(0, 12))
+
+        cards_row = self._reg_frame(tk.Frame(theme_card.body, bg=p.card_bg), "card_bg")
+        cards_row.pack(anchor="w")
+
+        for mode_val, label in (("system", "Theo hệ thống Windows"), ("light", "Chế độ Sáng"), ("dark", "Chế độ Tối")):
+            tc = FluentThemePreviewCard(
+                cards_row,
+                p,
+                self.fonts,
+                self.animator,
+                mode_value=mode_val,
+                label=label,
+                selected=(self.prefs.theme_mode == mode_val),
+                on_select=lambda m: self.set_theme_mode(m, animate=True),
+            )
+            tc.pack(side="left", padx=(0, 12))
+            self._theme_cards[mode_val] = tc
+
+        self._section_heading(body, "Chuyển động & Trải nghiệm")
+
+        anim_card = self._reg_fluent(
+            FluentSettingsCard(
+                body,
+                p,
+                self.fonts,
+                title="Hiệu ứng chuyển động mượt mà",
+                description="Bật hoạt ảnh chuyển trang, công tắc trượt, chỉ báo menu và mô phỏng tỉ lệ màn hình.",
+                icon=ICONS["appearance"],
+                bg_outer=p.bg_content,
+            ),
+            "bg_content",
+        )
+        anim_card.pack(fill="x", pady=(0, 6))
+        self._reg_fluent(
+            FluentToggleSwitch(
+                anim_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                variable=self.var_animations,
+                command=self._on_animations_toggled,
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
+        ).pack(side="right")
+
+        self._section_heading(body, "Quyền quản trị & Khôi phục khẩn cấp")
+
+        admin_card = self._reg_fluent(
+            FluentSettingsCard(
+                body,
+                p,
+                self.fonts,
+                title="Quyền Administrator & Phím tắt khẩn cấp",
+                description="Cần quyền Admin để bật/tắt PnP Monitor Driver. Nhấn Ctrl+Shift+F12 bất kỳ lúc nào để khôi phục.",
+                icon=ICONS["shield"],
+                bg_outer=p.bg_content,
+            ),
+            "bg_content",
+        )
+        admin_card.pack(fill="x", pady=(0, 6))
+        self._appearance_admin_btn = self._reg_fluent(
+            FluentButton(
+                admin_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                text="Khôi phục khẩn cấp",
+                icon=ICONS["restore"],
+                command=self._emergency_restore,
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
+        )
+        self._appearance_admin_btn.pack(side="right")
+
+        reset_card = self._reg_fluent(
+            FluentSettingsCard(
+                body,
+                p,
+                self.fonts,
+                title="Đặt lại toàn bộ cài đặt",
+                description="Đưa tất cả tùy chọn bước, preset tùy chỉnh và cấu hình hiển thị về mặc định.",
+                icon=ICONS["reset"],
+                bg_outer=p.bg_content,
+            ),
+            "bg_content",
+        )
+        reset_card.pack(fill="x", pady=(0, 6))
+        self._reg_fluent(
+            FluentButton(
+                reset_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                text="Đặt lại mặc định",
+                command=self._reset_preferences,
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
+        ).pack(side="right")
+
+    # --- Visual State Updaters ---
+
+    def _update_admin_visuals(self) -> None:
+        if not hasattr(self, "_admin_badge"):
+            return
+        if is_admin():
+            self._admin_btn.pack_forget()
+            self._admin_badge.set_status("done", "Administrator")
+            if not self._admin_badge.winfo_manager():
+                self._admin_badge.pack(side="left", pady=(6, 0))
+        else:
+            self._admin_badge.pack_forget()
+            if not self._admin_btn.winfo_manager():
+                self._admin_btn.pack(side="left", pady=(4, 0))
+
+    def _update_home_infobar(self) -> None:
+        if not hasattr(self, "_home_infobar"):
+            return
+        mon = self._selected_monitor()
+        msg_title, msg_body, sev = "", "", "info"
+        if not is_admin() and self.var_step_mon_driver.get():
+            sev = "warning"
+            msg_title = "Chưa có quyền Administrator"
+            msg_body = "Bước tắt Monitor Driver cần quyền Admin. Hãy bấm 'Cấp quyền Admin' trước khi kích hoạt."
+        elif mon and not mon.is_nvidia_gpu:
+            sev = "warning"
+            msg_title = "Màn hình không kết nối trực tiếp GPU NVIDIA"
+            msg_body = f"{mon.friendly_name} đang chạy qua {mon.adapter_name}. Chuyển MUX Switch sang NVIDIA GPU only nếu dùng laptop."
+
+        if msg_title:
+            self._home_infobar.set_content(sev, msg_title, msg_body)
+            if not self._home_infobar_visible:
+                self._home_infobar.pack(fill="x", pady=(0, 10), after=self._home_infobar.master.winfo_children()[1])
+                self._home_infobar_visible = True
+        elif self._home_infobar_visible:
+            self._home_infobar.pack_forget()
+            self._home_infobar_visible = False
+
+    def _on_animations_toggled(self) -> None:
+        enabled = bool(self.var_animations.get())
+        self.animator.set_enabled(enabled)
+        self._persist_preferences()
 
     # --- Logic & Event Handlers ---
 
@@ -1012,7 +1938,8 @@ class TrueStretchedApp(tk.Tk):
             self.var_target_hz.set(mon.max_safe_hz)
 
         self.var_max_hz_label.set(f"Max an toàn: {mon.max_safe_hz}Hz (EDID)")
-        self._redraw_preview()
+        self._redraw_preview(animate=not apply_saved_prefs)
+        self._update_home_infobar()
         self._persist_preferences()
 
         if not mon.is_nvidia_gpu:
@@ -1047,11 +1974,11 @@ class TrueStretchedApp(tk.Tk):
             p = self.presets[idx]
             self.var_custom_w.set(str(p.width))
             self.var_custom_h.set(str(p.height))
-            self._redraw_preview()
+            self._redraw_preview(animate=True)
             self._persist_preferences()
 
     def _on_custom_dim_changed(self) -> None:
-        self._redraw_preview()
+        self._redraw_preview(animate=True)
         self._persist_preferences()
 
     def _on_safe_hz_toggled(self) -> None:
@@ -1078,7 +2005,6 @@ class TrueStretchedApp(tk.Tk):
             messagebox.showerror("Lỗi", "Độ phân giải tối thiểu là 640x480.")
             return
 
-        # Deduplicate
         self.prefs.custom_presets = [
             p for p in self.prefs.custom_presets if not (int(p.get("width", 0)) == w and int(p.get("height", 0)) == h)
         ]
@@ -1131,12 +2057,7 @@ class TrueStretchedApp(tk.Tk):
         self._on_monitor_changed(preserve_custom=False)
         self.logger.info(f"Đã xóa preset tùy chỉnh {p.width}x{p.height}.")
 
-    def _redraw_preview(self) -> None:
-        c = self._preview_canvas
-        c.delete("all")
-        cw = max(300, c.winfo_width())
-        ch = max(150, c.winfo_height())
-
+    def _redraw_preview(self, animate: bool = True) -> None:
         mon = self._selected_monitor()
         nat_w = mon.native_width if mon else 1920
         nat_h = mon.native_height if mon else 1080
@@ -1144,52 +2065,31 @@ class TrueStretchedApp(tk.Tk):
             hz = int(self.var_target_hz.get())
         except (tk.TclError, ValueError):
             hz = mon.max_safe_hz if mon else 60
-
         try:
             tgt_w = max(320, int(self.var_custom_w.get()))
             tgt_h = max(240, int(self.var_custom_h.get()))
         except (tk.TclError, ValueError):
             tgt_w, tgt_h = 1440, 1080
 
-        pad = 22
-        avail_w = cw - pad * 2
-        avail_h = ch - pad * 2
-        scale = min(avail_w / nat_w, avail_h / nat_h)
-        pw = int(nat_w * scale)
-        ph = int(nat_h * scale)
-        x0 = (cw - pw) // 2
-        y0 = (ch - ph) // 2
-
-        c.create_rectangle(x0, y0, x0 + pw, y0 + ph, outline=BORDER, width=2, fill="#151B26")
+        if hasattr(self, "_preview_home"):
+            self._preview_home.set_geometry(nat_w, nat_h, tgt_w, tgt_h, hz, active=self.is_stretched_active, animate=animate)
+        if hasattr(self, "_preview_display"):
+            self._preview_display.set_geometry(nat_w, nat_h, tgt_w, tgt_h, hz, active=self.is_stretched_active, animate=animate)
 
         nat_aspect = nat_w / nat_h
         tgt_aspect = tgt_w / tgt_h
-        if tgt_aspect < nat_aspect:
-            inner_w = int(ph * tgt_aspect)
-            ix0 = x0 + (pw - inner_w) // 2
-            c.create_rectangle(ix0, y0 + 2, ix0 + inner_w, y0 + ph - 2, outline=TEXT_MUTED, dash=(4, 4), width=1)
-
-        c.create_rectangle(x0 + 3, y0 + 3, x0 + pw - 3, y0 + ph - 3, outline=ACCENT_CRIMSON, width=2)
-
-        stretch_ratio = nat_aspect / tgt_aspect if tgt_aspect > 0 else 1.0
-        c.create_text(
-            cw // 2,
-            ch // 2 - 10,
-            text=f"{tgt_w} × {tgt_h}  @  {hz}Hz",
-            fill=TEXT_PRIMARY,
-            font=("Consolas", 12, "bold"),
-        )
-        c.create_text(
-            cw // 2,
-            ch // 2 + 14,
-            text=f"Độ giãn ngang: {stretch_ratio:.2f}x  |  Full-screen Fill (Không viền đen)",
-            fill=ACCENT_SAFE if stretch_ratio > 1.02 else TEXT_MUTED,
-            font=FONT_BODY,
-        )
-
-        self._preview_meta.configure(
-            text=f"Gốc: {nat_w}x{nat_h} ({nat_aspect:.2f}:1)  ->  Mục tiêu: {tgt_w}x{tgt_h} ({tgt_aspect:.2f}:1)"
-        )
+        if hasattr(self, "_preview_meta"):
+            self._preview_meta.configure(
+                text=f"Gốc: {nat_w}×{nat_h} ({nat_aspect:.2f}:1)  →  Mục tiêu: {tgt_w}×{tgt_h} @ {hz}Hz ({tgt_aspect:.2f}:1)"
+            )
+        if hasattr(self, "_hero_summary"):
+            mon_name = mon.friendly_name if mon else "Chưa nhận diện màn hình"
+            self._hero_summary.configure(text=f"{mon_name}  |  Mục tiêu: {tgt_w}×{tgt_h} @ {hz} Hz")
+        if hasattr(self, "_quick_display_card"):
+            mon_name = mon.friendly_name if mon else "Chưa chọn"
+            self._quick_display_card.set_text(
+                description=f"{mon_name} ({nat_w}×{nat_h}) → {tgt_w}×{tgt_h} @ {hz} Hz"
+            )
 
     def _browse_valorant_dir(self) -> None:
         chosen = filedialog.askdirectory(title="Chọn thư mục VALORANT\\Saved\\Config hoặc WindowsClient")
@@ -1216,18 +2116,20 @@ class TrueStretchedApp(tk.Tk):
         self.var_val_profile_filter.set(matched_label)
 
         if not self._valorant_profiles:
-            self._val_info_label.configure(
-                text="Chưa tìm thấy GameUserSettings.ini. Hãy mở game ít nhất 1 lần hoặc bấm 'Chọn thư mục...'.",
-                fg=ACCENT_WARN,
+            self._val_infobar.set_content(
+                "warning",
+                "Chưa tìm thấy GameUserSettings.ini",
+                "Hãy mở game ít nhất 1 lần hoặc bấm 'Chọn thư mục...' bên dưới.",
             )
         else:
             preview = ", ".join(
                 p.alias if p.alias else f"{p.profile_id[:10]}...({p.last_modified})"
                 for p in self._valorant_profiles
             )
-            self._val_info_label.configure(
-                text=f"Tìm thấy {len(self._valorant_profiles)} profile (mới nhất trước): {preview}",
-                fg=ACCENT_SAFE,
+            self._val_infobar.set_content(
+                "success",
+                f"Đã tìm thấy {len(self._valorant_profiles)} profile",
+                f"Mới nhất trước: {preview}",
             )
 
     def _selected_valorant_profile_obj(self) -> Optional[ValorantProfileInfo]:
@@ -1314,6 +2216,7 @@ class TrueStretchedApp(tk.Tk):
         self.prefs.target_height = h
         self.prefs.target_hz = hz
         self.prefs.auto_max_safe_hz = self.var_auto_max_hz.get()
+        self.prefs.animations_enabled = self.var_animations.get()
         self.prefs.steps = self._collect_settings()
         try:
             save_preferences(self.prefs)
@@ -1342,8 +2245,11 @@ class TrueStretchedApp(tk.Tk):
         self.var_auto_watch.set(st.auto_watch_valorant)
         self.var_custom_val_dir.set("")
         self.var_val_display_mode.set("Windowed Fullscreen (1 - Khuyên dùng)")
+        self.var_animations.set(self.prefs.animations_enabled)
+        self.animator.set_enabled(self.prefs.animations_enabled)
         self._watcher.stop()
         self._restoring_prefs = False
+        self.set_theme_mode(self.prefs.theme_mode, animate=True)
         self._refresh_monitors(apply_saved_prefs=False)
         self._refresh_valorant_profiles()
         self._persist_preferences()
@@ -1429,7 +2335,7 @@ class TrueStretchedApp(tk.Tk):
             )
             return
 
-        self._busy = True
+        self._set_busy(True)
         self._create_nv_btn.configure(state="disabled")
         self._update_step_badge("nvidia_res", "running", "Đang tạo profile...")
         self.logger.info(f"Đang tạo profile NVIDIA riêng lẻ: {tgt_w}x{tgt_h} @ {tgt_hz}Hz trên {mon.friendly_name}...")
@@ -1443,7 +2349,7 @@ class TrueStretchedApp(tk.Tk):
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_create_nv_finished(self, ok: bool, msg: str, tgt_w: int, tgt_h: int, tgt_hz: int) -> None:
-        self._busy = False
+        self._set_busy(False)
         self._create_nv_btn.configure(state="normal")
         if ok:
             self.logger.success(msg)
@@ -1467,6 +2373,7 @@ class TrueStretchedApp(tk.Tk):
 
         settings = self._collect_settings()
         self.logger.info("--- Bắt đầu kiểm tra hệ thống (Pre-flight Dry Run) ---")
+        self._navigate_to("logs", animate=True)
 
         def worker() -> None:
             checks = self.orchestrator.run_preflight_diagnostics(mon, tgt_w, tgt_h, tgt_hz, settings)
@@ -1483,39 +2390,30 @@ class TrueStretchedApp(tk.Tk):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _update_step_badge(self, key: str, status: str, detail: str) -> None:
-        badge = self._step_badges.get(key)
-        if not badge:
-            return
-        styles = {
-            "pending": ("Chờ", TEXT_MUTED, BG_ELEVATED),
-            "running": ("Đang chạy", ACCENT_WARN, BG_ELEVATED),
-            "done": (detail or "Xong", ACCENT_SAFE, BG_ELEVATED),
-            "skipped": (detail or "Bỏ qua", TEXT_MUTED, BG_ELEVATED),
-            "warning": (detail or "Cảnh báo", ACCENT_WARN, BG_ELEVATED),
-            "error": (detail or "Lỗi", ACCENT_CRIMSON, BG_ELEVATED),
-        }
-        txt, fg, bg = styles.get(status, ("Chờ", TEXT_MUTED, BG_ELEVATED))
-        badge.configure(text=txt, fg=fg, bg=bg)
+    def _update_step_badge(self, key: str, status: str, detail: str = "") -> None:
+        for badge in self._step_badges.get(key, []):
+            badge.set_status(status, detail)
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        state = "disabled" if busy else "normal"
+        self._toggle_btn.configure(state=state)
+        if busy:
+            self._hero_progress.start_indeterminate()
+        else:
+            self._hero_progress.stop()
 
     def _set_active_visual(self, active: bool) -> None:
         self.is_stretched_active = active
         if active:
-            self._status_dot.configure(fg=ACCENT_SAFE)
-            self._status_text.configure(text="Trạng thái: Đang bật True Stretched")
-            self._toggle_btn.configure(
-                text="Khôi phục màn hình gốc",
-                bg=BG_ELEVATED,
-                activebackground=BORDER,
-            )
+            self._status_dot.configure(fg=self.palette.success_fg)
+            self._status_text.configure(text="Đang bật True Stretched")
+            self._toggle_btn.configure(text="Khôi phục màn hình gốc", icon=ICONS["restore"], variant="standard")
         else:
-            self._status_dot.configure(fg=TEXT_MUTED)
-            self._status_text.configure(text="Trạng thái: Màn hình gốc (Native)")
-            self._toggle_btn.configure(
-                text="Bật True Stretched",
-                bg=ACCENT_CRIMSON,
-                activebackground=ACCENT_CRIMSON_HOVER,
-            )
+            self._status_dot.configure(fg=self.palette.text_tertiary)
+            self._status_text.configure(text="Màn hình gốc (Native)")
+            self._toggle_btn.configure(text="Bật True Stretched", icon=ICONS["play"], variant="accent")
+        self._redraw_preview(animate=True)
 
     def _on_toggle_clicked(self) -> None:
         if self._busy:
@@ -1550,8 +2448,7 @@ class TrueStretchedApp(tk.Tk):
                 self._request_admin()
             return
 
-        self._busy = True
-        self._toggle_btn.configure(state="disabled")
+        self._set_busy(True)
 
         def worker() -> None:
             ok = self.orchestrator.activate(
@@ -1562,13 +2459,12 @@ class TrueStretchedApp(tk.Tk):
                 settings,
                 on_step=lambda k, s, d: self.after(0, self._update_step_badge, k, s, d),
             )
-            self.after(0, lambda: self._on_activate_finished(ok, f"{tgt_w}x{tgt_h}@{tgt_hz}Hz", settings))
+            self.after(0, lambda: self._on_activate_finished(ok, f"{tgt_w}×{tgt_h}@{tgt_hz}Hz", settings))
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_activate_finished(self, ok: bool, res_label: str, settings: StepSettings) -> None:
-        self._busy = False
-        self._toggle_btn.configure(state="normal")
+        self._set_busy(False)
         if not ok:
             self._set_active_visual(False)
             return
@@ -1577,6 +2473,9 @@ class TrueStretchedApp(tk.Tk):
         if settings.require_confirm_timeout:
             ConfirmRollbackDialog(
                 self,
+                self.palette,
+                self.fonts,
+                self.animator,
                 settings.confirm_timeout_seconds,
                 res_label,
                 on_keep=lambda: self.logger.success("Người dùng đã xác nhận giữ cấu hình True Stretched."),
@@ -1586,8 +2485,7 @@ class TrueStretchedApp(tk.Tk):
     def _run_restore(self) -> None:
         if self._busy:
             return
-        self._busy = True
-        self._toggle_btn.configure(state="disabled")
+        self._set_busy(True)
 
         def worker() -> None:
             ok = self.orchestrator.restore(
@@ -1598,8 +2496,7 @@ class TrueStretchedApp(tk.Tk):
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_restore_finished(self, ok: bool) -> None:
-        self._busy = False
-        self._toggle_btn.configure(state="normal")
+        self._set_busy(False)
         self._set_active_visual(False)
         if ok:
             self._refresh_monitors(apply_saved_prefs=False)
@@ -1610,9 +2507,11 @@ class TrueStretchedApp(tk.Tk):
 
     def _on_hotkey_status(self, ok: bool, label: str) -> None:
         if ok:
-            self.var_hotkey_label.set(f"Phím tắt khẩn cấp: {label}")
+            self.var_hotkey_label.set(label)
+            self._hotkey_pill.set_status("info", label)
         else:
-            self.var_hotkey_label.set("Phím tắt: Không khả dụng")
+            self.var_hotkey_label.set("Phím tắt không khả dụng")
+            self._hotkey_pill.set_status("warning", "Phím tắt bận")
             self.logger.warning("Không thể đăng ký phím tắt toàn cục (Ctrl+Shift+F12 / Ctrl+Alt+F12 đã bị chiếm).")
 
     def _on_auto_watch_toggled(self) -> None:
@@ -1657,25 +2556,63 @@ class TrueStretchedApp(tk.Tk):
         else:
             messagebox.showerror("Lỗi UAC", "Không thể nâng quyền Administrator.")
 
-    def _poll_logs(self) -> None:
-        try:
-            while True:
-                ts, level, msg = self.logger.ui_queue.get_nowait()
-                self._log_text.configure(state="normal")
+    # --- Logs & Filtering ---
+
+    def _set_log_filter(self, code: str) -> None:
+        self._log_filter = code
+        for k, btn in self._log_filter_btns.items():
+            btn.configure(variant="accent" if k == code else "standard")
+        self._rerender_logs()
+
+    def _matches_filter(self, level: str) -> bool:
+        return self._log_filter == "ALL" or level == self._log_filter
+
+    def _append_log_entry_to_widget(self, ts: str, level: str, msg: str, is_raw: bool) -> None:
+        if not self._matches_filter(level):
+            return
+        self._log_text.configure(state="normal")
+        if is_raw:
+            self._log_text.insert("end", f"{msg}\n", level)
+        else:
+            self._log_text.insert("end", f"[{ts}] ", "INFO")
+            self._log_text.insert("end", f"[{level}] ", level)
+            self._log_text.insert("end", f"{msg}\n")
+        self._log_text.see("end")
+        self._log_text.configure(state="disabled")
+
+    def _rerender_logs(self) -> None:
+        self._log_text.configure(state="normal")
+        self._log_text.delete("1.0", "end")
+        for ts, level, msg, is_raw in self._log_entries:
+            if not self._matches_filter(level):
+                continue
+            if is_raw:
+                self._log_text.insert("end", f"{msg}\n", level)
+            else:
                 self._log_text.insert("end", f"[{ts}] ", "INFO")
                 self._log_text.insert("end", f"[{level}] ", level)
                 self._log_text.insert("end", f"{msg}\n")
-                self._log_text.see("end")
-                self._log_text.configure(state="disabled")
+        self._log_text.see("end")
+        self._log_text.configure(state="disabled")
+
+    def _poll_logs(self) -> None:
+        try:
+            if not self.winfo_exists():
+                return
+            while True:
+                ts, level, msg = self.logger.ui_queue.get_nowait()
+                self._log_entries.append((ts, level, msg, False))
+                self._append_log_entry_to_widget(ts, level, msg, False)
         except queue.Empty:
             pass
-        self.after(120, self._poll_logs)
+        except tk.TclError:
+            return
+        self._log_poll_after_id = self.after(120, self._poll_logs)
 
     def _load_existing_logs(self) -> None:
         lines = self.logger.read_all_logs()
         if not lines:
             return
-        self._log_text.configure(state="normal")
         for line in lines:
             tag = "INFO"
             if "[SUCCESS]" in line:
@@ -1684,10 +2621,9 @@ class TrueStretchedApp(tk.Tk):
                 tag = "WARNING"
             elif "[ERROR]" in line:
                 tag = "ERROR"
-            self._log_text.insert("end", line + "\n", tag)
-        self._log_text.insert("end", "--- Phiên làm việc mới ---\n", "INFO")
-        self._log_text.see("end")
-        self._log_text.configure(state="disabled")
+            self._log_entries.append(("", tag, line, True))
+        self._log_entries.append(("", "INFO", "--- Phiên làm việc mới ---", True))
+        self._rerender_logs()
 
     def _clear_log(self) -> None:
         if not messagebox.askyesno(
@@ -1695,6 +2631,7 @@ class TrueStretchedApp(tk.Tk):
             "Bạn có chắc muốn xóa toàn bộ nhật ký hiển thị và các file log cũ trên máy không?",
         ):
             return
+        self._log_entries.clear()
         self._log_text.configure(state="normal")
         self._log_text.delete("1.0", "end")
         self._log_text.configure(state="disabled")
@@ -1719,3 +2656,23 @@ class TrueStretchedApp(tk.Tk):
         self._hotkey.stop()
         self.logger.close()
         self.destroy()
+
+    def destroy(self) -> None:
+        if self._resize_nav_after is not None:
+            try:
+                self.after_cancel(self._resize_nav_after)
+            except tk.TclError:
+                pass
+            self._resize_nav_after = None
+        if self._log_poll_after_id is not None:
+            try:
+                self.after_cancel(self._log_poll_after_id)
+            except tk.TclError:
+                pass
+            self._log_poll_after_id = None
+        try:
+            self.animator.shutdown()
+        except Exception:
+            pass
+        clear_cache(self)
+        super().destroy()

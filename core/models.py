@@ -109,6 +109,8 @@ class UserPreferences:
     auto_max_safe_hz: bool = True
     custom_presets: List[Dict] = field(default_factory=list)
     valorant_profile_aliases: Dict[str, str] = field(default_factory=dict)
+    theme_mode: str = "system"  # "system", "light", or "dark"
+    animations_enabled: bool = True
     steps: StepSettings = field(default_factory=StepSettings)
 
     def to_dict(self) -> Dict:
@@ -141,6 +143,9 @@ class UserPreferences:
         )
         raw_aliases = data.get("valorant_profile_aliases", {})
         aliases = {str(k): str(v) for k, v in raw_aliases.items()} if isinstance(raw_aliases, dict) else {}
+        raw_theme = str(data.get("theme_mode", "system")).lower()
+        theme_mode = raw_theme if raw_theme in ("system", "light", "dark") else "system"
+        animations_enabled = bool(data.get("animations_enabled", True))
         return cls(
             selected_device_name=str(data.get("selected_device_name", "")),
             target_width=max(640, int(data.get("target_width", 1440))),
@@ -149,6 +154,8 @@ class UserPreferences:
             auto_max_safe_hz=bool(data.get("auto_max_safe_hz", True)),
             custom_presets=list(data.get("custom_presets", [])),
             valorant_profile_aliases=aliases,
+            theme_mode=theme_mode,
+            animations_enabled=animations_enabled,
             steps=steps,
         )
 
