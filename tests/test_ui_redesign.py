@@ -25,7 +25,15 @@ from ui.fluent_render import (
     render_rounded_corners,
     render_rounded_rect,
 )
-from ui.theme import DARK_PALETTE, LIGHT_PALETTE, contrast_ratio, interpolate_palette, resolve_palette
+from ui.theme import (
+    DARK_PALETTE,
+    LIGHT_PALETTE,
+    apply_window_icon,
+    contrast_ratio,
+    get_asset_path,
+    interpolate_palette,
+    resolve_palette,
+)
 
 
 def _sample_monitor() -> MonitorInfo:
@@ -248,6 +256,139 @@ class UIRedesignTests(unittest.TestCase):
                     self.assertTrue(any(p.width == 1280 and p.height == 960 for p in app.presets))
                     app._set_active_visual(True)
                     app._set_active_visual(False)
+                finally:
+                    app._watcher.stop()
+                    app.logger.close()
+                    app.destroy()
+
+    def test_app_icon_assets_and_window_binding(self) -> None:
+        for fname in ("app_icon.ico", "app_icon.png", "app_icon_64.png", "app_icon_24.png"):
+            path = get_asset_path(fname)
+            self.assertTrue(path.exists(), f"Missing asset: {path}")
+            self.assertGreater(path.stat().st_size, 0, f"Empty asset: {path}")
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            apply_window_icon(root, apply_default=True)
+            photo = getattr(root, "_app_icon_photo", None)
+            self.assertIsNotNone(photo)
+            self.assertEqual(photo.width(), 64)
+            self.assertEqual(photo.height(), 64)
+        finally:
+            root.destroy()
+
+    def test_fluent_dropdown_api_and_popup(self) -> None:
+        from ui.theme import resolve_fonts
+        from ui.widgets import FluentDropdown
+
+        root = tk.Tk()
+        root.geometry("600x400")
+        try:
+            fonts = resolve_fonts(root)
+            anim = AnimationEngine(root, enabled=False)
+            var = tk.StringVar()
+            selected_events = []
+            dd = FluentDropdown(
+                root,
+                DARK_PALETTE,
+                fonts,
+                anim,
+                textvariable=var,
+                values=["Alpha", "Beta", "Gamma"],
+                width=220,
+                on_select=lambda: selected_events.append(var.get()),
+            )
+            dd.pack(padx=20, pady=20)
+            root.update()
+
+            dd["values"] = ["Monitor 1", "Monitor 2", "Monitor 3"]
+            self.assertEqual(dd["values"], ("Monitor 1", "Monitor 2", "Monitor 3"))
+            self.assertEqual(dd.current(), -1)
+            dd.current(1)
+            self.assertEqual(dd.current(), 1)
+            self.assertEqual(dd.get(), "Monitor 2")
+            self.assertEqual(var.get(), "Monitor 2")
+
+            dd.set("Custom")
+            self.assertEqual(dd.get(), "Custom")
+            self.assertEqual(dd.current(), -1)
+
+            dd.toggle_popup()
+            self.assertIsNotNone(dd._popup)
+            root.update_idletasks()
+            dd._choose_index(2)
+            self.assertIsNone(dd._popup)
+            self.assertEqual(dd.get(), "Monitor 3")
+            self.assertEqual(selected_events, ["Monitor 3"])
+
+            dd.apply_theme(LIGHT_PALETTE)
+            dd.close_popup()
+            anim.shutdown()
+        finally:
+            root.destroy()
+
+    def test_status_footer_two_lines(self) -> None:
+        from ui.theme import resolve_fonts
+        from ui.widgets import FluentStatusFooter
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            fonts = resolve_fonts(root)
+            anim = AnimationEngine(root, enabled=False)
+            clicked = []
+            footer = FluentStatusFooter(root, DARK_PALETTE, fonts, anim, on_open_logs=lambda: clicked.append(True))
+            footer.pack(fill="x")
+            footer.push_message("10:00:01", "INFO", "First message", flash=False)
+            footer.push_message("10:00:02", "SUCCESS", "Second message", flash=True)
+            self.assertIn("Second message", footer._text1.cget("text"))
+            self.assertIn("First message", footer._text2.cget("text"))
+            footer.push_message("10:00:03", "ERROR", "Third error", flash=True)
+            self.assertIn("Third error", footer._text1.cget("text"))
+            self.assertIn("Second message", footer._text2.cget("text"))
+
+            footer.apply_theme(LIGHT_PALETTE)
+            footer.set_messages([])
+            self.assertIn("Sẵn sàng.", footer._text1.cget("text"))
+            anim.shutdown()
+        finally:
+            root.destroy()
+
+    def test_continuous_scroll_and_fast_nav_toggle(self) -> None:
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            eng = AnimationEngine(root, enabled=True, frame_ms=10)
+            ticks = []
+            eng.animate_continuous("cont", lambda dt: (ticks.append(dt), len(ticks) < 3)[1])
+            self.assertTrue(eng.is_running("cont"))
+            eng.set_enabled(False)
+            self.assertFalse(eng.is_running("cont"))
+            self.assertGreaterEqual(len(ticks), 1)
+            eng.shutdown()
+        finally:
+            root.destroy()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch.dict(os.environ, {"LOCALAPPDATA": tmp}),
+                patch("ui.app.enumerate_monitors", return_value=[_sample_monitor()]),
+                patch("ui.app.find_valorant_profiles", return_value=[]),
+                patch("ui.app.has_pending_recovery", return_value=False),
+                patch("ui.app.GlobalPanicHotkey"),
+            ):
+                from ui.app import TrueStretchedApp
+
+                app = TrueStretchedApp()
+                try:
+                    app.update()
+                    self.assertTrue(hasattr(app, "_status_footer"))
+                    self.assertEqual(app._parse_raw_log_line("2026-12-27 03:00:00 [SUCCESS] Done", "SUCCESS"), ("03:00:00", "SUCCESS", "Done"))
+                    app._nav.set_expanded(False, animate=False)
+                    self.assertFalse(app._nav.is_expanded)
+                    app._nav.set_expanded(True, animate=False)
+                    self.assertTrue(app._nav.is_expanded)
                 finally:
                     app._watcher.stop()
                     app.logger.close()

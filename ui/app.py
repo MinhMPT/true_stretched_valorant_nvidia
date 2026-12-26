@@ -29,14 +29,17 @@ from ui.theme import (
     FontSet,
     ThemePalette,
     apply_window_dwm_theme,
+    apply_window_icon,
     detect_windows_animations_enabled,
     interpolate_palette,
     resolve_fonts,
     resolve_palette,
+    set_windows_app_id,
 )
 from ui.widgets import (
     FluentButton,
     FluentCard,
+    FluentDropdown,
     FluentExpander,
     FluentInfoBar,
     FluentNavPane,
@@ -44,6 +47,7 @@ from ui.widgets import (
     FluentScrollFrame,
     FluentSettingsCard,
     FluentStatusBadge,
+    FluentStatusFooter,
     FluentThemePreviewCard,
     FluentToggleSwitch,
     NavItemSpec,
@@ -78,6 +82,7 @@ class ConfirmRollbackDialog(tk.Toplevel):
     ) -> None:
         super().__init__(parent)
         self.title("Xác nhận hiển thị an toàn")
+        apply_window_icon(self, apply_default=False)
         self.configure(bg=palette.bg_mica)
         self.resizable(False, False)
         self.transient(parent)
@@ -209,8 +214,10 @@ class TrueStretchedApp(tk.Tk):
     """Windows 11 Settings / PowerToys styled True Stretched NVIDIA desktop app."""
 
     def __init__(self) -> None:
+        set_windows_app_id()
         super().__init__()
         self.title("True Stretched NVIDIA")
+        apply_window_icon(self, apply_default=True)
         self.geometry("1140x760")
         self.minsize(900, 640)
 
@@ -224,7 +231,7 @@ class TrueStretchedApp(tk.Tk):
 
         self.palette: ThemePalette = resolve_palette(self.prefs.theme_mode)
         self.fonts: FontSet = resolve_fonts(self)
-        self.animator = AnimationEngine(self, enabled=initial_anim, frame_ms=16)
+        self.animator = AnimationEngine(self, enabled=initial_anim, frame_ms=10)
 
         self.configure(bg=self.palette.bg_mica)
 
@@ -300,6 +307,7 @@ class TrueStretchedApp(tk.Tk):
 
         self._configure_ttk_styles()
         self._build_shell()
+        self.bind_all("<MouseWheel>", self._on_global_mousewheel, add="+")
         self.report_callback_exception = self._handle_tk_exception
 
         # Global Panic Hotkey
@@ -526,8 +534,9 @@ class TrueStretchedApp(tk.Tk):
             on_quick_theme_toggle=self._on_quick_theme_toggle,
             initial_key="home",
             on_manual_toggle=lambda _exp: setattr(self, "_manual_nav_toggle", True),
+            on_layout_sync=self._sync_content_shell_left,
         )
-        self._nav.pack(side="left", fill="y")
+        self._nav.place(x=0, y=0, width=FluentNavPane.EXPANDED_W, relheight=1.0)
 
         # Main WinUI 3 rounded content surface area
         self._content_shell = tk.Frame(
@@ -536,11 +545,32 @@ class TrueStretchedApp(tk.Tk):
             highlightbackground=p.bg_content_border,
             highlightthickness=1,
         )
-        self._content_shell.pack(side="left", fill="both", expand=True, padx=(0, 8), pady=(4, 8))
+        self._content_shell.place(
+            x=FluentNavPane.EXPANDED_W,
+            y=4,
+            relwidth=1.0,
+            width=-(FluentNavPane.EXPANDED_W + 8),
+            relheight=1.0,
+            height=-12,
+        )
         self._content_shell.bind("<Configure>", self._on_shell_resize, add="+")
+
+        # Always-visible 2-line activity status footer pinned to the bottom
+        self._status_footer = self._reg_fluent(
+            FluentStatusFooter(
+                self._content_shell,
+                p,
+                self.fonts,
+                self.animator,
+                on_open_logs=lambda: self._navigate_to("logs", animate=True),
+            )
+        )
+        self._status_footer.pack(side="bottom", fill="x")
 
         self._page_host = tk.Frame(self._content_shell, bg=p.bg_content)
         self._page_host.pack(fill="both", expand=True)
+
+        self._nav.lift()
 
         # Build all 6 pages upfront so every var/control is immediately available
         self._build_page_home()
@@ -552,6 +582,29 @@ class TrueStretchedApp(tk.Tk):
 
         for sf in self._page_scrolls.values():
             sf.bind_new_children()
+
+    def _sync_content_shell_left(self, nav_w: int) -> None:
+        try:
+            self._content_shell.place_configure(x=nav_w, width=-(nav_w + 8))
+        except tk.TclError:
+            pass
+
+    def _on_global_mousewheel(self, event: tk.Event) -> Optional[str]:
+        try:
+            widget = event.widget
+            if isinstance(widget, tk.Text):
+                return None
+            top = widget.winfo_toplevel()
+            if getattr(top, "_is_dropdown_popup", False):
+                return None
+            if top is not self:
+                return None
+        except Exception:
+            return None
+        sf = self._page_scrolls.get(self._current_page)
+        if sf is not None:
+            return sf.handle_mousewheel(event)
+        return None
 
     def _create_scrollable_page(self, key: str, title: str, subtitle: str = "") -> tk.Frame:
         sf = FluentScrollFrame(self._page_host, self.palette, self.animator, padx=28, pady=22)
@@ -902,9 +955,20 @@ class TrueStretchedApp(tk.Tk):
             "bg_content",
         )
         mon_card.pack(fill="x", pady=(0, 6))
-        self._mon_combo = ttk.Combobox(mon_card.control_frame, textvariable=self.var_monitor, state="readonly", width=36, style="Fluent.TCombobox")
+        self._mon_combo = self._reg_fluent(
+            FluentDropdown(
+                mon_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                textvariable=self.var_monitor,
+                width=290,
+                on_select=lambda: self._on_monitor_changed(preserve_custom=False),
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
+        )
         self._mon_combo.pack(side="left", padx=(0, 8))
-        self._mon_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_monitor_changed(preserve_custom=False))
         self._reg_fluent(
             FluentButton(
                 mon_card.control_frame,
@@ -933,9 +997,20 @@ class TrueStretchedApp(tk.Tk):
             "bg_content",
         )
         preset_card.pack(fill="x", pady=(0, 6))
-        self._preset_combo = ttk.Combobox(preset_card.control_frame, textvariable=self.var_preset, state="readonly", width=30, style="Fluent.TCombobox")
+        self._preset_combo = self._reg_fluent(
+            FluentDropdown(
+                preset_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                textvariable=self.var_preset,
+                width=240,
+                on_select=self._on_preset_changed,
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
+        )
         self._preset_combo.pack(side="left", padx=(0, 6))
-        self._preset_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_preset_changed())
 
         self._reg_fluent(
             FluentButton(
@@ -1288,16 +1363,21 @@ class TrueStretchedApp(tk.Tk):
             "bg_content",
         )
         scale_card.pack(fill="x", pady=(0, 6))
-        self._scaling_combo = ttk.Combobox(
-            scale_card.control_frame,
-            textvariable=self.var_scaling_performer,
-            values=["GPU (Full-screen Stretched)", "Display (Màn hình tự scale)"],
-            state="readonly",
-            width=26,
-            style="Fluent.TCombobox",
+        self._scaling_combo = self._reg_fluent(
+            FluentDropdown(
+                scale_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                textvariable=self.var_scaling_performer,
+                values=["GPU (Full-screen Stretched)", "Display (Màn hình tự scale)"],
+                width=245,
+                on_select=self._persist_preferences,
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
         )
         self._scaling_combo.pack(side="left", padx=(0, 8))
-        self._scaling_combo.bind("<<ComboboxSelected>>", lambda _e: self._persist_preferences())
         self._reg_fluent(
             FluentButton(
                 scale_card.control_frame,
@@ -1324,16 +1404,21 @@ class TrueStretchedApp(tk.Tk):
             "bg_content",
         )
         mouse_card.pack(fill="x", pady=(0, 6))
-        self._mouse_combo = ttk.Combobox(
-            mouse_card.control_frame,
-            textvariable=self.var_enhance_pointer_precision,
-            values=["Tắt (Khuyên dùng cho FPS)", "Bật"],
-            state="readonly",
-            width=24,
-            style="Fluent.TCombobox",
+        self._mouse_combo = self._reg_fluent(
+            FluentDropdown(
+                mouse_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                textvariable=self.var_enhance_pointer_precision,
+                values=["Tắt (Khuyên dùng cho FPS)", "Bật"],
+                width=225,
+                on_select=self._persist_preferences,
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
         )
         self._mouse_combo.pack(side="left", padx=(0, 8))
-        self._mouse_combo.bind("<<ComboboxSelected>>", lambda _e: self._persist_preferences())
         self._reg_fluent(
             FluentButton(
                 mouse_card.control_frame,
@@ -1520,15 +1605,20 @@ class TrueStretchedApp(tk.Tk):
             "bg_content",
         )
         prof_card.pack(fill="x", pady=(0, 6))
-        self._val_profile_combo = ttk.Combobox(
-            prof_card.control_frame,
-            textvariable=self.var_val_profile_filter,
-            state="readonly",
-            width=30,
-            style="Fluent.TCombobox",
+        self._val_profile_combo = self._reg_fluent(
+            FluentDropdown(
+                prof_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                textvariable=self.var_val_profile_filter,
+                width=260,
+                on_select=self._persist_preferences,
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
         )
         self._val_profile_combo.pack(side="left", padx=(0, 8))
-        self._val_profile_combo.bind("<<ComboboxSelected>>", lambda _e: self._persist_preferences())
         self._reg_fluent(
             FluentButton(
                 prof_card.control_frame,
@@ -1556,20 +1646,25 @@ class TrueStretchedApp(tk.Tk):
             "bg_content",
         )
         mode_card.pack(fill="x", pady=(0, 6))
-        self._val_mode_combo = ttk.Combobox(
-            mode_card.control_frame,
-            textvariable=self.var_val_display_mode,
-            values=[
-                "Windowed Fullscreen (1 - Khuyên dùng)",
-                "Fullscreen (0)",
-                "Legacy Mode (2)",
-            ],
-            state="readonly",
-            width=34,
-            style="Fluent.TCombobox",
+        self._val_mode_combo = self._reg_fluent(
+            FluentDropdown(
+                mode_card.control_frame,
+                p,
+                self.fonts,
+                self.animator,
+                textvariable=self.var_val_display_mode,
+                values=[
+                    "Windowed Fullscreen (1 - Khuyên dùng)",
+                    "Fullscreen (0)",
+                    "Legacy Mode (2)",
+                ],
+                width=285,
+                on_select=self._persist_preferences,
+                bg_surface=p.card_bg,
+            ),
+            "card_bg",
         )
         self._val_mode_combo.pack(side="right")
-        self._val_mode_combo.bind("<<ComboboxSelected>>", lambda _e: self._persist_preferences())
 
     # --- Page 5: Nhật ký hoạt động (Logs) ---
 
@@ -2603,16 +2698,34 @@ class TrueStretchedApp(tk.Tk):
                 ts, level, msg = self.logger.ui_queue.get_nowait()
                 self._log_entries.append((ts, level, msg, False))
                 self._append_log_entry_to_widget(ts, level, msg, False)
+                if hasattr(self, "_status_footer"):
+                    self._status_footer.push_message(ts, level, msg, flash=True)
         except queue.Empty:
             pass
         except tk.TclError:
             return
         self._log_poll_after_id = self.after(120, self._poll_logs)
 
+    @staticmethod
+    def _parse_raw_log_line(raw: str, fallback_level: str) -> Tuple[str, str, str]:
+        """Parse 'YYYY-MM-DD HH:MM:SS [LEVEL] message' into compact (HH:MM:SS, LEVEL, message)."""
+        line = (raw or "").strip()
+        ts = ""
+        msg = line
+        if len(line) >= 19 and line[4] == "-" and line[7] == "-" and line[10] == " ":
+            ts = line[11:19]
+            rest = line[20:].strip()
+            if rest.startswith("[") and "]" in rest:
+                msg = rest.split("]", 1)[1].strip()
+            else:
+                msg = rest
+        return (ts, fallback_level, msg)
+
     def _load_existing_logs(self) -> None:
         lines = self.logger.read_all_logs()
         if not lines:
             return
+        recent: List[Tuple[str, str, str]] = []
         for line in lines:
             tag = "INFO"
             if "[SUCCESS]" in line:
@@ -2622,8 +2735,11 @@ class TrueStretchedApp(tk.Tk):
             elif "[ERROR]" in line:
                 tag = "ERROR"
             self._log_entries.append(("", tag, line, True))
+            recent.append(self._parse_raw_log_line(line, tag))
         self._log_entries.append(("", "INFO", "--- Phiên làm việc mới ---", True))
         self._rerender_logs()
+        if hasattr(self, "_status_footer") and recent:
+            self._status_footer.set_messages(recent[-2:])
 
     def _clear_log(self) -> None:
         if not messagebox.askyesno(
@@ -2635,6 +2751,8 @@ class TrueStretchedApp(tk.Tk):
         self._log_text.configure(state="normal")
         self._log_text.delete("1.0", "end")
         self._log_text.configure(state="disabled")
+        if hasattr(self, "_status_footer"):
+            self._status_footer.set_messages([])
         ok, msg = self.logger.clear_all_logs()
         if ok:
             self.logger.info(msg)
@@ -2658,6 +2776,17 @@ class TrueStretchedApp(tk.Tk):
         self.destroy()
 
     def destroy(self) -> None:
+        try:
+            self.unbind_all("<MouseWheel>")
+        except Exception:
+            pass
+        for name in ("_mon_combo", "_preset_combo", "_scaling_combo", "_mouse_combo", "_val_profile_combo", "_val_mode_combo"):
+            dd = getattr(self, name, None)
+            if dd is not None and hasattr(dd, "close_popup"):
+                try:
+                    dd.close_popup()
+                except Exception:
+                    pass
         if self._resize_nav_after is not None:
             try:
                 self.after_cancel(self._resize_nav_after)

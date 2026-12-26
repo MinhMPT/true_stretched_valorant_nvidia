@@ -74,12 +74,15 @@ class _AnimationTask:
     easing: Callable[[float], float]
     on_complete: Optional[Callable[[], None]] = None
     loop: bool = False
+    continuous: bool = False
+    on_tick: Optional[Callable[[float], bool]] = None
+    last_time: float = 0.0
 
 
 class AnimationEngine:
-    """Single-loop ~60 FPS animation scheduler with cancellable keyed transitions."""
+    """Single-loop ~100 FPS animation scheduler with cancellable keyed transitions."""
 
-    def __init__(self, root: tk.Misc, enabled: bool = True, frame_ms: int = 16) -> None:
+    def __init__(self, root: tk.Misc, enabled: bool = True, frame_ms: int = 10) -> None:
         self.root = root
         self.enabled = bool(enabled)
         self.frame_ms = max(8, int(frame_ms))
@@ -96,6 +99,9 @@ class AnimationEngine:
             self._stop_timer()
             for task in pending:
                 if task.loop:
+                    continue
+                if task.continuous and task.on_tick is not None:
+                    self._safe_call(task.on_tick, 1.0)
                     continue
                 self._safe_call(task.on_frame, 1.0)
                 if task.on_complete:
@@ -160,6 +166,31 @@ class AnimationEngine:
         self._safe_call(on_frame, 0.0)
         self._ensure_timer()
 
+    def animate_continuous(
+        self,
+        key: str,
+        on_tick: Callable[[float], bool],
+    ) -> None:
+        """Run a delta-time continuous task until on_tick(dt) returns False."""
+        if self._destroyed:
+            return
+        self._tasks.pop(key, None)
+        if not self.enabled:
+            self._safe_call(on_tick, 1.0)
+            return
+        now = time.perf_counter()
+        self._tasks[key] = _AnimationTask(
+            key=key,
+            start_time=now,
+            duration_s=0.0,
+            on_frame=lambda _u: None,
+            easing=linear,
+            continuous=True,
+            on_tick=on_tick,
+            last_time=now,
+        )
+        self._ensure_timer()
+
     def cancel(self, key: str) -> None:
         self._tasks.pop(key, None)
         if not self._tasks:
@@ -220,6 +251,16 @@ class AnimationEngine:
         for key in list(self._tasks.keys()):
             task = self._tasks.get(key)
             if task is None:
+                continue
+            if task.continuous and task.on_tick is not None:
+                dt = max(0.001, min(0.05, now - task.last_time))
+                task.last_time = now
+                try:
+                    keep = bool(task.on_tick(dt))
+                except tk.TclError:
+                    keep = False
+                if not keep and self._tasks.get(key) is task:
+                    self._tasks.pop(key, None)
                 continue
             elapsed = now - task.start_time
             if task.loop:

@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import math
+import time
 import tkinter as tk
 import tkinter.font as tkfont
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from ui.animator import AnimationEngine, ease_out_cubic, ease_out_fluent, lerp, lerp_color
 from ui.fluent_render import render_circle, render_pill, render_rounded_corners, render_rounded_rect
-from ui.theme import ICONS, FontSet, ThemePalette
+from ui.theme import ICONS, FontSet, ThemePalette, get_asset_path
 
 
 def _parent_bg(widget: tk.Misc, fallback: str) -> str:
@@ -1385,6 +1387,7 @@ class FluentScrollFrame(tk.Frame):
         self._thumb_hover = False
         self._dragging = False
         self._drag_offset = 0.0
+        self._last_sb_state: Optional[Tuple] = None
 
         super().__init__(master, bg=palette.bg_content)
 
@@ -1448,26 +1451,35 @@ class FluentScrollFrame(tk.Frame):
         else:
             self._update_scrollbar()
 
+    def handle_mousewheel(self, event: tk.Event) -> str:
+        return self._on_mousewheel(event)
+
     def _on_mousewheel(self, event: tk.Event) -> str:
         max_px = self._max_scroll_px()
         if max_px <= 0.0:
             return "break"
-        delta_px = -(event.delta / 120.0) * 86.0
+        delta_px = -(event.delta / 120.0) * 108.0
         if not self._animator.is_running(self._anim_key):
             self._scroll_target_px = self._scroll_px
         self._scroll_target_px = max(0.0, min(max_px, self._scroll_target_px + delta_px))
 
-        start_px = self._scroll_px
-        target_px = self._scroll_target_px
-
         if not self._animator.enabled:
-            self._apply_scroll_px(target_px)
+            self._apply_scroll_px(self._scroll_target_px)
             return "break"
 
-        def frame(u: float) -> None:
-            self._apply_scroll_px(lerp(start_px, target_px, u))
+        def step(dt: float) -> bool:
+            max_now = self._max_scroll_px()
+            self._scroll_target_px = max(0.0, min(max_now, self._scroll_target_px))
+            diff = self._scroll_target_px - self._scroll_px
+            if abs(diff) < 0.5 or dt >= 1.0:
+                self._apply_scroll_px(self._scroll_target_px)
+                return False
+            factor = 1.0 - math.exp(-dt * 18.0)
+            self._apply_scroll_px(self._scroll_px + diff * factor)
+            return True
 
-        self._animator.animate(self._anim_key, 170, frame, easing=ease_out_cubic)
+        if not self._animator.is_running(self._anim_key):
+            self._animator.animate_continuous(self._anim_key, step)
         return "break"
 
     def scroll_to_top(self) -> None:
@@ -1491,15 +1503,22 @@ class FluentScrollFrame(tk.Frame):
                 return
             first, last = self._yview_fractions()
             if last - first >= 0.995:
-                self._scrollbar.itemconfigure(self._thumb_id, state="hidden")
+                state_key = ("hidden",)
+                if state_key != self._last_sb_state:
+                    self._last_sb_state = state_key
+                    self._scrollbar.itemconfigure(self._thumb_id, state="hidden")
                 return
-            y0 = first * sb_h
-            y1 = max(y0 + 28, last * sb_h)
+            y0 = int(round(first * sb_h))
+            y1 = int(round(max(y0 + 28, last * sb_h)))
             if y1 > sb_h:
                 y0 = max(0, sb_h - 28)
                 y1 = sb_h
             color = self._palette.scrollbar_thumb_hover if (self._thumb_hover or self._dragging) else self._palette.scrollbar_thumb
             x0, x1 = (1, 7) if (self._thumb_hover or self._dragging) else (2, 6)
+            state_key = ("normal", x0, y0, x1, y1, color)
+            if state_key == self._last_sb_state:
+                return
+            self._last_sb_state = state_key
             self._scrollbar.coords(self._thumb_id, x0, y0, x1, y1)
             self._scrollbar.itemconfigure(self._thumb_id, fill=color, state="normal")
         except tk.TclError:
@@ -1579,6 +1598,7 @@ class FluentNavPane(tk.Frame):
         on_quick_theme_toggle: Callable[[], None],
         initial_key: str = "home",
         on_manual_toggle: Optional[Callable[[bool], None]] = None,
+        on_layout_sync: Optional[Callable[[int], None]] = None,
     ) -> None:
         super().__init__(master, bg=palette.bg_mica, width=self.EXPANDED_W)
         self.pack_propagate(False)
@@ -1589,6 +1609,7 @@ class FluentNavPane(tk.Frame):
         self._on_select = on_select
         self._on_quick_theme_toggle = on_quick_theme_toggle
         self._on_manual_toggle = on_manual_toggle
+        self._on_layout_sync = on_layout_sync
 
         self._expanded = True
         self._cur_width = float(self.EXPANDED_W)
@@ -1626,12 +1647,32 @@ class FluentNavPane(tk.Frame):
 
         self._brand_frame = tk.Frame(top, bg=p.bg_mica)
         self._brand_frame.place(x=54, y=6)
+        self._brand_icon_img = None
+        self._brand_icon_lbl: Optional[tk.Label] = None
+        icon_path = get_asset_path("app_icon_24.png")
+        if icon_path.exists():
+            try:
+                self._brand_icon_img = tk.PhotoImage(file=str(icon_path), master=self)
+                self._brand_icon_lbl = tk.Label(
+                    self._brand_frame,
+                    image=self._brand_icon_img,
+                    bg=p.bg_mica,
+                    bd=0,
+                    highlightthickness=0,
+                )
+                self._brand_icon_lbl.pack(side="left", padx=(0, 8), pady=4)
+            except Exception:
+                self._brand_icon_img = None
+                self._brand_icon_lbl = None
+
+        self._brand_text_frame = tk.Frame(self._brand_frame, bg=p.bg_mica)
+        self._brand_text_frame.pack(side="left")
         self._brand_title = tk.Label(
-            self._brand_frame, text="True Stretched", font=self._fonts.body_strong, fg=p.text_primary, bg=p.bg_mica, anchor="w"
+            self._brand_text_frame, text="True Stretched", font=self._fonts.body_strong, fg=p.text_primary, bg=p.bg_mica, anchor="w"
         )
         self._brand_title.pack(anchor="w")
         self._brand_sub = tk.Label(
-            self._brand_frame, text="NVIDIA Display Utility", font=self._fonts.caption, fg=p.text_tertiary, bg=p.bg_mica, anchor="w"
+            self._brand_text_frame, text="NVIDIA Display Utility", font=self._fonts.caption, fg=p.text_tertiary, bg=p.bg_mica, anchor="w"
         )
         self._brand_sub.pack(anchor="w")
 
@@ -1806,6 +1847,12 @@ class FluentNavPane(tk.Frame):
         if self._on_manual_toggle:
             self._on_manual_toggle(self._expanded)
 
+    def _set_pane_width(self, width_px: int) -> None:
+        if self.winfo_manager() == "place":
+            self.place_configure(width=width_px)
+        else:
+            super(FluentNavPane, self).configure(width=width_px)
+
     def set_expanded(self, expanded: bool, animate: bool = True) -> None:
         target_state = bool(expanded)
         if target_state == self._expanded and animate:
@@ -1815,6 +1862,9 @@ class FluentNavPane(tk.Frame):
         end_w = float(self.EXPANDED_W if self._expanded else self.COMPACT_W)
 
         if not self._expanded:
+            # Resize content shell once upfront while sliding pane over it
+            if self._on_layout_sync is not None and animate and self._animator.enabled:
+                self._on_layout_sync(self.COMPACT_W)
             self._brand_frame.place_forget()
             self._theme_label.place_forget()
             for _row, _ic, txt in self._item_rows.values():
@@ -1825,23 +1875,36 @@ class FluentNavPane(tk.Frame):
             for _row, _ic, txt in self._item_rows.values():
                 txt.place(x=44, y=0, relwidth=1.0, width=-50, height=self.ITEM_H)
 
+        try:
+            self.lift()
+        except tk.TclError:
+            pass
+
         def frame(u: float) -> None:
             w = lerp(start_w, end_w, u)
             self._cur_width = w
-            super(FluentNavPane, self).configure(width=int(round(w)))
+            self._set_pane_width(int(round(w)))
 
-        if animate:
-            self._animator.animate("nav_width", 200, frame, easing=ease_out_fluent, on_complete=lambda: self._snap_pill_to(self._selected_key))
+        def done() -> None:
+            if self._on_layout_sync is not None:
+                self._on_layout_sync(int(round(end_w)))
+            self._snap_pill_to(self._selected_key)
+
+        if animate and self._animator.enabled:
+            self._animator.animate("nav_width", 115, frame, easing=ease_out_fluent, on_complete=done)
         else:
             self._animator.cancel("nav_width")
             frame(1.0)
-            self._snap_pill_to(self._selected_key)
+            done()
 
     def apply_theme(self, palette: ThemePalette) -> None:
         self._palette = palette
         self.configure(bg=palette.bg_mica)
         self._hamburger.configure(bg=palette.bg_mica, fg=palette.text_primary)
         self._brand_frame.configure(bg=palette.bg_mica)
+        self._brand_text_frame.configure(bg=palette.bg_mica)
+        if self._brand_icon_lbl is not None:
+            self._brand_icon_lbl.configure(bg=palette.bg_mica)
         self._brand_title.configure(bg=palette.bg_mica, fg=palette.text_primary)
         self._brand_sub.configure(bg=palette.bg_mica, fg=palette.text_tertiary)
         self._main_wrap.configure(bg=palette.bg_mica)
@@ -2150,3 +2213,607 @@ class FluentThemePreviewCard(tk.Canvas):
     def apply_theme(self, palette: ThemePalette) -> None:
         self._palette = palette
         self._redraw()
+
+
+_OPEN_DROPDOWN: Optional["FluentDropdown"] = None
+
+
+def _truncate_text(widget: tk.Misc, text: str, font_spec: Tuple, max_px: int) -> str:
+    if not text or max_px <= 16:
+        return ""
+    if _measure_text(widget, text, font_spec) <= max_px:
+        return text
+    ellipsis = "…"
+    lo, hi = 0, len(text)
+    best = ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = text[:mid].rstrip() + ellipsis
+        if _measure_text(widget, cand, font_spec) <= max_px:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best or ellipsis
+
+
+class FluentDropdown(tk.Canvas):
+    """WinUI 3 ComboBox replacement with rounded trigger and borderless floating popup."""
+
+    ITEM_H = 34
+    MAX_VISIBLE = 8
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        palette: ThemePalette,
+        fonts: FontSet,
+        animator: AnimationEngine,
+        textvariable: Optional[tk.StringVar] = None,
+        values: Sequence[str] = (),
+        width: int = 260,
+        height: int = 32,
+        on_select: Optional[Callable[[], None]] = None,
+        bg_surface: Optional[str] = None,
+    ) -> None:
+        self._palette = palette
+        self._fonts = fonts
+        self._animator = animator
+        self._var = textvariable
+        self._values: List[str] = list(values)
+        self._value: str = textvariable.get() if textvariable is not None else ""
+        self._width = int(width)
+        self._height = int(height)
+        self._on_select = on_select
+        self._bg_surface = bg_surface
+        self._hover_t = 0.0
+        self._focused = False
+        self._img_ref = None
+        self._drawn_size = (0, 0)
+        self._anim_key = f"dd_{id(self)}"
+        self._popup_anim_key = f"dd_pop_{id(self)}"
+
+        self._popup: Optional[tk.Toplevel] = None
+        self._popup_canvas: Optional[tk.Canvas] = None
+        self._popup_scroll_y = 0.0
+        self._popup_hover_idx = -1
+        self._popup_rows: List[Tuple[tk.Frame, tk.Frame, tk.Label]] = []
+        self._popup_vp: Optional[tk.Frame] = None
+        self._popup_inner: Optional[tk.Frame] = None
+        self._popup_target_h = 0
+        self._popup_w = 0
+        self._trace_id: Optional[str] = None
+
+        surf = bg_surface or _parent_bg(master, palette.card_bg)
+        super().__init__(
+            master,
+            width=self._width,
+            height=self._height,
+            bg=surf,
+            highlightthickness=0,
+            bd=0,
+            takefocus=1,
+            cursor="hand2",
+        )
+
+        if self._var is not None:
+            self._trace_id = self._var.trace_add("write", self._on_var_changed)
+
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonRelease-1>", lambda _e: self.toggle_popup())
+        self.bind("<FocusIn>", lambda _e: self._set_focus(True))
+        self.bind("<FocusOut>", lambda _e: self._set_focus(False))
+        self.bind("<Return>", lambda _e: self._open_popup())
+        self.bind("<space>", lambda _e: self._open_popup())
+        self.bind("<Down>", lambda _e: self._open_popup())
+        self.bind("<Configure>", self._on_configure)
+        self.bind("<Destroy>", self._on_destroy)
+
+        self._redraw()
+
+    def _on_destroy(self, _e: tk.Event) -> None:
+        self.close_popup()
+        if self._var is not None and self._trace_id is not None:
+            try:
+                self._var.trace_remove("write", self._trace_id)
+            except Exception:
+                pass
+            self._trace_id = None
+
+    def _on_var_changed(self, *_args) -> None:
+        if self._var is None:
+            return
+        try:
+            self._value = self._var.get()
+        except Exception:
+            return
+        self._redraw()
+
+    def _set_focus(self, focused: bool) -> None:
+        self._focused = focused
+        self._redraw()
+
+    def _on_configure(self, event: tk.Event) -> None:
+        sz = (event.width, event.height)
+        if sz != self._drawn_size and event.width > 4 and event.height > 4:
+            self._redraw()
+
+    def _on_enter(self, _e: tk.Event) -> None:
+        start = self._hover_t
+
+        def frame(u: float) -> None:
+            self._hover_t = lerp(start, 1.0, u)
+            self._redraw()
+
+        self._animator.animate(self._anim_key, 100, frame, easing=ease_out_fluent)
+
+    def _on_leave(self, _e: tk.Event) -> None:
+        start = self._hover_t
+
+        def frame(u: float) -> None:
+            self._hover_t = lerp(start, 0.0, u)
+            self._redraw()
+
+        self._animator.animate(self._anim_key, 130, frame, easing=ease_out_fluent)
+
+    def __setitem__(self, key: str, value) -> None:
+        if key == "values":
+            self._values = list(value) if value is not None else []
+            self._redraw()
+            return
+        super().__setitem__(key, value)
+
+    def __getitem__(self, key: str):
+        if key == "values":
+            return tuple(self._values)
+        return super().__getitem__(key)
+
+    def get(self) -> str:
+        if self._var is not None:
+            try:
+                return str(self._var.get())
+            except Exception:
+                pass
+        return self._value
+
+    def set(self, value: str) -> None:
+        self._value = str(value)
+        if self._var is not None:
+            self._var.set(self._value)
+        self._redraw()
+
+    def current(self, newindex: Optional[int] = None) -> int:
+        if newindex is not None:
+            idx = int(newindex)
+            if 0 <= idx < len(self._values):
+                self.set(self._values[idx])
+                return idx
+            return -1
+        cur_val = self.get()
+        try:
+            return self._values.index(cur_val)
+        except ValueError:
+            return -1
+
+    def _redraw(self) -> None:
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+
+        p = self._palette
+        w = self.winfo_width()
+        h = self.winfo_height()
+        if w <= 4:
+            w = self._width
+        if h <= 4:
+            h = self._height
+        self._drawn_size = (w, h)
+        surf = self._bg_surface or _parent_bg(self, p.card_bg)
+        super().configure(bg=surf)
+
+        is_open = self._popup is not None
+        fill = lerp_color(p.control_input_bg, p.control_hover, self._hover_t) if not is_open else p.control_hover
+        border = p.accent if (is_open or self._focused) else p.control_border
+        bw = 2.0 if (is_open or self._focused) else 1.0
+
+        self.delete("all")
+        self._img_ref = render_rounded_rect(w, h, 5, fill=fill, border=border, bg=surf, border_width=bw, master=self)
+        self.create_image(0, 0, anchor="nw", image=self._img_ref)
+
+        display_txt = _truncate_text(self, self.get(), self._fonts.body, max(20, w - 42))
+        self.create_text(
+            12,
+            h / 2.0,
+            text=display_txt,
+            font=self._fonts.body,
+            fill=p.text_primary if display_txt else p.text_tertiary,
+            anchor="w",
+        )
+        chev = ICONS["chevron_up"] if is_open else ICONS["chevron_down"]
+        self.create_text(
+            w - 16,
+            h / 2.0,
+            text=chev,
+            font=(self._fonts.icon_family, 9),
+            fill=p.text_secondary,
+            anchor="center",
+        )
+
+    def toggle_popup(self) -> None:
+        if self._popup is not None:
+            self.close_popup()
+        else:
+            self._open_popup()
+
+    def _open_popup(self) -> None:
+        global _OPEN_DROPDOWN
+        if _OPEN_DROPDOWN is not None and _OPEN_DROPDOWN is not self:
+            _OPEN_DROPDOWN.close_popup()
+        if self._popup is not None or not self._values:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+            self.update_idletasks()
+        except tk.TclError:
+            return
+
+        _OPEN_DROPDOWN = self
+        p = self._palette
+        widest = max((_measure_text(self, v, self._fonts.body) for v in self._values), default=120)
+        trig_w = max(self._width, self.winfo_width())
+        popup_w = min(540, max(trig_w, widest + 48))
+        visible = min(len(self._values), self.MAX_VISIBLE)
+        content_h = len(self._values) * self.ITEM_H
+        target_h = visible * self.ITEM_H + 10
+
+        scr_w = self.winfo_screenwidth()
+        scr_h = self.winfo_screenheight()
+        rx = self.winfo_rootx()
+        ry = self.winfo_rooty()
+        trig_h = max(self._height, self.winfo_height())
+
+        pos_x = max(6, min(scr_w - popup_w - 6, rx))
+        if ry + trig_h + 4 + target_h <= scr_h - 16:
+            pos_y = ry + trig_h + 4
+        else:
+            pos_y = max(6, ry - target_h - 4)
+
+        popup = tk.Toplevel(self)
+        popup.overrideredirect(True)
+        popup.attributes("-topmost", True)
+        popup.configure(bg=p.control_border)
+        setattr(popup, "_is_dropdown_popup", True)
+        self._popup = popup
+        self._popup_target_h = target_h
+        self._popup_w = popup_w
+        self._popup_scroll_y = 0.0
+        self._popup_hover_idx = max(0, self.current())
+
+        outer = tk.Frame(popup, bg=p.card_bg, padx=4, pady=4)
+        outer.pack(fill="both", expand=True, padx=1, pady=1)
+
+        vp = tk.Frame(outer, bg=p.card_bg)
+        vp.pack(fill="both", expand=True)
+        inner = tk.Frame(vp, bg=p.card_bg)
+        inner.place(x=0, y=0, relwidth=1.0)
+        self._popup_vp = vp
+        self._popup_inner = inner
+        self._popup_rows = []
+
+        cur_idx = self.current()
+        for i, val in enumerate(self._values):
+            row = tk.Frame(inner, bg=p.card_bg, height=self.ITEM_H, cursor="hand2")
+            row.pack(fill="x")
+            row.pack_propagate(False)
+
+            pill = tk.Frame(row, bg=p.accent if i == cur_idx else p.card_bg, width=3, height=16)
+            pill.place(x=4, y=(self.ITEM_H - 16) // 2, width=3, height=16)
+
+            display_val = _truncate_text(popup, val, self._fonts.body_strong if i == cur_idx else self._fonts.body, popup_w - 38)
+            lbl = tk.Label(
+                row,
+                text=display_val,
+                font=self._fonts.body_strong if i == cur_idx else self._fonts.body,
+                fg=p.text_primary,
+                bg=p.card_bg,
+                anchor="w",
+                cursor="hand2",
+            )
+            lbl.place(x=14, y=0, relwidth=1.0, width=-22, height=self.ITEM_H)
+            self._popup_rows.append((row, pill, lbl))
+
+            for w in (row, pill, lbl):
+                w.bind("<Enter>", lambda _e, idx=i: self._set_popup_hover(idx))
+                w.bind("<ButtonRelease-1>", lambda _e, idx=i: self._choose_index(idx))
+                if content_h > visible * self.ITEM_H:
+                    w.bind("<MouseWheel>", self._on_popup_wheel, add="+")
+
+        self._refresh_popup_rows()
+
+        if content_h > visible * self.ITEM_H:
+            popup.bind("<MouseWheel>", self._on_popup_wheel, add="+")
+            # Scroll so selected item is visible
+            sel_y = max(0, cur_idx * self.ITEM_H - (visible // 2) * self.ITEM_H)
+            max_s = max(0, content_h - (target_h - 10))
+            self._popup_scroll_y = float(min(max_s, sel_y))
+            inner.place_configure(y=-int(round(self._popup_scroll_y)))
+
+        popup.bind("<ButtonPress-1>", self._on_popup_click_outside, add="+")
+        popup.bind("<Escape>", lambda _e: self.close_popup())
+        popup.bind("<Up>", lambda _e: self._move_popup_hover(-1))
+        popup.bind("<Down>", lambda _e: self._move_popup_hover(1))
+        popup.bind("<Return>", lambda _e: self._choose_index(self._popup_hover_idx))
+
+        start_h = max(24, int(round(target_h * 0.55)))
+
+        def frame(u: float) -> None:
+            if self._popup is not popup:
+                return
+            ch = int(round(lerp(start_h, target_h, u)))
+            popup.geometry(f"{popup_w}x{ch}+{pos_x}+{pos_y}")
+
+        self._animator.animate(self._popup_anim_key, 100, frame, easing=ease_out_fluent)
+        try:
+            popup.focus_force()
+            popup.grab_set()
+        except tk.TclError:
+            pass
+        self._redraw()
+
+    def _on_popup_click_outside(self, event: tk.Event) -> None:
+        if self._popup is None:
+            return
+        try:
+            px, py = self._popup.winfo_rootx(), self._popup.winfo_rooty()
+            pw, ph = self._popup.winfo_width(), self._popup.winfo_height()
+            if not (px <= event.x_root <= px + pw and py <= event.y_root <= py + ph):
+                self.close_popup()
+        except tk.TclError:
+            self.close_popup()
+
+    def _on_popup_wheel(self, event: tk.Event) -> str:
+        if self._popup_inner is None or self._popup is None:
+            return "break"
+        content_h = len(self._values) * self.ITEM_H
+        vp_h = max(self.ITEM_H, self._popup_target_h - 10)
+        max_s = max(0.0, float(content_h - vp_h))
+        delta = -(event.delta / 120.0) * (self.ITEM_H * 1.5)
+        self._popup_scroll_y = max(0.0, min(max_s, self._popup_scroll_y + delta))
+        self._popup_inner.place_configure(y=-int(round(self._popup_scroll_y)))
+        return "break"
+
+    def _move_popup_hover(self, delta: int) -> None:
+        if not self._values:
+            return
+        nxt = max(0, min(len(self._values) - 1, self._popup_hover_idx + delta))
+        self._set_popup_hover(nxt)
+
+    def _set_popup_hover(self, idx: int) -> None:
+        self._popup_hover_idx = idx
+        self._refresh_popup_rows()
+
+    def _refresh_popup_rows(self) -> None:
+        p = self._palette
+        cur_idx = self.current()
+        for i, (row, pill, lbl) in enumerate(self._popup_rows):
+            if i == cur_idx:
+                bg = p.nav_selected if i != self._popup_hover_idx else p.control_hover
+                pill_bg = p.accent
+                font = self._fonts.body_strong
+            elif i == self._popup_hover_idx:
+                bg = p.nav_hover
+                pill_bg = bg
+                font = self._fonts.body
+            else:
+                bg = p.card_bg
+                pill_bg = bg
+                font = self._fonts.body
+            try:
+                row.configure(bg=bg)
+                pill.configure(bg=pill_bg)
+                lbl.configure(bg=bg, font=font, fg=p.text_primary)
+            except tk.TclError:
+                pass
+
+    def _choose_index(self, idx: int) -> None:
+        if not (0 <= idx < len(self._values)):
+            self.close_popup()
+            return
+        val = self._values[idx]
+        self.set(val)
+        self.close_popup()
+        if self._on_select is not None:
+            self._on_select()
+        try:
+            self.event_generate("<<ComboboxSelected>>")
+        except tk.TclError:
+            pass
+
+    def close_popup(self) -> None:
+        global _OPEN_DROPDOWN
+        self._animator.cancel(self._popup_anim_key)
+        popup = self._popup
+        self._popup = None
+        self._popup_rows = []
+        self._popup_vp = None
+        self._popup_inner = None
+        if _OPEN_DROPDOWN is self:
+            _OPEN_DROPDOWN = None
+        if popup is not None:
+            try:
+                popup.grab_release()
+            except Exception:
+                pass
+            try:
+                if popup.winfo_exists():
+                    popup.destroy()
+            except tk.TclError:
+                pass
+        self._redraw()
+
+    def apply_theme(self, palette: ThemePalette, bg_surface: Optional[str] = None) -> None:
+        self.close_popup()
+        self._palette = palette
+        if bg_surface is not None:
+            self._bg_surface = bg_surface
+        self._redraw()
+
+
+class FluentStatusFooter(tk.Frame):
+    """Always-visible 2-line activity status bar pinned at the bottom of the app."""
+
+    HEIGHT = 54
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        palette: ThemePalette,
+        fonts: FontSet,
+        animator: AnimationEngine,
+        on_open_logs: Callable[[], None],
+    ) -> None:
+        super().__init__(master, bg=palette.card_bg_secondary, height=self.HEIGHT)
+        self.pack_propagate(False)
+        self._palette = palette
+        self._fonts = fonts
+        self._animator = animator
+        self._anim_key = f"footer_flash_{id(self)}"
+        self._entries: List[Tuple[str, str, str]] = [("", "INFO", "Sẵn sàng.")]
+
+        self._top_div = tk.Frame(self, bg=palette.divider, height=1)
+        self._top_div.pack(fill="x")
+
+        body = tk.Frame(self, bg=palette.card_bg_secondary)
+        body.pack(fill="both", expand=True)
+        self._body = body
+
+        self._accent_bar = tk.Frame(body, bg=palette.info_fg, width=3)
+        self._accent_bar.pack(side="left", fill="y", pady=8, padx=(10, 10))
+
+        self._lines_frame = tk.Frame(body, bg=palette.card_bg_secondary)
+        self._lines_frame.pack(side="left", fill="both", expand=True, pady=6)
+
+        self._row1 = tk.Frame(self._lines_frame, bg=palette.card_bg_secondary)
+        self._row1.pack(fill="x", anchor="w")
+        self._icon1 = tk.Label(self._row1, text=ICONS["info"], font=(fonts.icon_family, 9), fg=palette.info_fg, bg=palette.card_bg_secondary, width=2)
+        self._icon1.pack(side="left")
+        self._text1 = tk.Label(self._row1, text="Sẵn sàng.", font=fonts.body, fg=palette.text_primary, bg=palette.card_bg_secondary, anchor="w")
+        self._text1.pack(side="left", fill="x", expand=True)
+
+        self._row2 = tk.Frame(self._lines_frame, bg=palette.card_bg_secondary)
+        self._row2.pack(fill="x", anchor="w", pady=(1, 0))
+        self._icon2 = tk.Label(self._row2, text="", font=(fonts.icon_family, 8), fg=palette.text_tertiary, bg=palette.card_bg_secondary, width=2)
+        self._icon2.pack(side="left")
+        self._text2 = tk.Label(self._row2, text="", font=fonts.caption, fg=palette.text_secondary, bg=palette.card_bg_secondary, anchor="w")
+        self._text2.pack(side="left", fill="x", expand=True)
+
+        self._logs_btn = FluentButton(
+            body,
+            palette,
+            fonts,
+            animator,
+            text="Nhật ký",
+            icon=ICONS["logs"],
+            variant="subtle",
+            height=28,
+            padx=10,
+            command=on_open_logs,
+            bg_surface=palette.card_bg_secondary,
+        )
+        self._logs_btn.pack(side="right", padx=(10, 14), pady=12)
+        self._last_w = 0
+        self.bind("<Configure>", self._on_configure)
+
+        self._render_entries()
+
+    def _on_configure(self, event: tk.Event) -> None:
+        if event.width != self._last_w and event.width > 120:
+            self._last_w = event.width
+            self._render_entries()
+
+    def _level_visuals(self, level: str) -> Tuple[str, str, str]:
+        p = self._palette
+        lvl = (level or "INFO").upper()
+        if lvl == "SUCCESS":
+            return ICONS["check"], p.success_fg, p.success_bg
+        if lvl == "WARNING":
+            return ICONS["warning"], p.warning_fg, p.warning_bg
+        if lvl == "ERROR":
+            return ICONS["error"], p.error_fg, p.error_bg
+        return ICONS["info"], p.info_fg, p.info_bg
+
+    @staticmethod
+    def _format_line(ts: str, msg: str) -> str:
+        clean = " ".join((msg or "").splitlines()).strip()
+        if ts:
+            return f"[{ts}] {clean}"
+        return clean
+
+    def push_message(self, ts: str, level: str, msg: str, flash: bool = True) -> None:
+        self._entries.insert(0, (ts, (level or "INFO").upper(), msg))
+        self._entries = self._entries[:2]
+        self._render_entries()
+        if flash and self._animator.enabled:
+            _ic, _fg, tint = self._level_visuals(level)
+            base_bg = self._palette.card_bg_secondary
+
+            def frame(u: float) -> None:
+                c = lerp_color(tint, base_bg, u)
+                try:
+                    self._row1.configure(bg=c)
+                    self._icon1.configure(bg=c)
+                    self._text1.configure(bg=c)
+                except tk.TclError:
+                    pass
+
+            self._animator.animate(self._anim_key, 280, frame, easing=ease_out_fluent)
+
+    def set_messages(self, entries: List[Tuple[str, str, str]]) -> None:
+        if not entries:
+            self._entries = [("", "INFO", "Sẵn sàng.")]
+        else:
+            self._entries = list(reversed(entries[-2:]))
+        self._render_entries()
+
+    def _render_entries(self) -> None:
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        max_px = max(220, (self.winfo_width() or 860) - 180)
+        e1 = self._entries[0] if self._entries else ("", "INFO", "Sẵn sàng.")
+        ic1, fg1, _bg1 = self._level_visuals(e1[1])
+        self._accent_bar.configure(bg=fg1)
+        self._icon1.configure(text=ic1, fg=fg1)
+        self._text1.configure(text=_truncate_text(self, self._format_line(e1[0], e1[2]), self._fonts.body, max_px), fg=self._palette.text_primary)
+
+        if len(self._entries) > 1:
+            e2 = self._entries[1]
+            ic2, fg2, _bg2 = self._level_visuals(e2[1])
+            self._icon2.configure(text=ic2, fg=fg2)
+            self._text2.configure(text=_truncate_text(self, self._format_line(e2[0], e2[2]), self._fonts.caption, max_px), fg=self._palette.text_secondary)
+        else:
+            self._icon2.configure(text="")
+            self._text2.configure(text="")
+
+    def apply_theme(self, palette: ThemePalette) -> None:
+        self._animator.cancel(self._anim_key)
+        self._palette = palette
+        bg = palette.card_bg_secondary
+        self.configure(bg=bg)
+        self._top_div.configure(bg=palette.divider)
+        self._body.configure(bg=bg)
+        self._lines_frame.configure(bg=bg)
+        self._row1.configure(bg=bg)
+        self._row2.configure(bg=bg)
+        self._icon1.configure(bg=bg)
+        self._text1.configure(bg=bg)
+        self._icon2.configure(bg=bg)
+        self._text2.configure(bg=bg)
+        self._logs_btn.apply_theme(palette, bg)
+        self._render_entries()

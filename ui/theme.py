@@ -5,6 +5,7 @@ import sys
 import tkinter as tk
 import tkinter.font as tkfont
 from dataclasses import dataclass, fields
+from pathlib import Path
 from typing import Dict, Tuple
 
 
@@ -407,5 +408,43 @@ def apply_window_dwm_theme(window: tk.Wm, palette: ThemePalette) -> None:
         dwmapi.DwmSetWindowAttribute(
             ctypes.c_void_p(hwnd), 34, ctypes.byref(border_color), ctypes.sizeof(border_color)
         )
+    except Exception:
+        pass
+
+
+def get_asset_path(filename: str) -> Path:
+    """Resolve asset path both in source checkout and PyInstaller onefile bundle."""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(getattr(sys, "_MEIPASS")) / "assets" / filename
+    return Path(__file__).resolve().parent.parent / "assets" / filename
+
+
+def set_windows_app_id(app_id: str = "MinhMPT.TrueStretchedNVIDIA.App") -> None:
+    """Set explicit Windows AppUserModelID so Taskbar shows the app's own icon."""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+    except Exception:
+        pass
+
+
+def apply_window_icon(window: tk.Wm, apply_default: bool = True) -> None:
+    """Apply the unified app icon (.ico + 64px PNG iconphoto) safely to a Tk window."""
+    try:
+        ico_path = get_asset_path("app_icon.ico")
+        if ico_path.exists():
+            if apply_default:
+                window.iconbitmap(default=str(ico_path))
+            else:
+                window.iconbitmap(str(ico_path))
+    except Exception:
+        pass
+    try:
+        png_path = get_asset_path("app_icon_64.png")
+        if png_path.exists():
+            photo = tk.PhotoImage(file=str(png_path), master=window)  # type: ignore[arg-type]
+            setattr(window, "_app_icon_photo", photo)
+            window.iconphoto(apply_default, photo)
     except Exception:
         pass
